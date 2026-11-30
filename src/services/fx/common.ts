@@ -151,15 +151,7 @@ export type KeetaFXAnchorEstimateResponse = ({
 });
 
 /**
- * An exchange rate between two tokens, in base units: `quote` base units of
- * the quote (source) token are worth `base` base units of the base
- * (destination) token. Both are non-negative integers as strings, so they
- * carry each token's decimal places: a client converts with
- * `amount * base / quote` on base-unit amounts. They are not whole-token
- * prices and have no size limit.
- *
- * Example: 1 KTA (18 decimal places) is worth 0.44 USD (2 decimal places),
- * so `{ quote: '1000000000000000000', base: '44' }` (or any equal fraction).
+ * Base-unit exchange rate: a client converts with amount * base / quote. Not a whole-token price.
  */
 export type KeetaFXAnchorMarketPriceRatio = {
 	/**

@@ -1112,7 +1112,6 @@ function convertUsingMarketPriceRatio(
 	return(divideRoundingUp(conversionValue * quote, base));
 }
 
-
 export interface GetPricesArgs<Asset extends ConversionInput['from']> {
 	assets: Asset[],
 	priceIn: ConversionInput['from'],

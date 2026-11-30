@@ -1287,40 +1287,6 @@ test('getMarketPrices config controls cache, reference amount, and disable', asy
 		}
 	});
 
-	await using disabledServer = createServer({
-		getMarketPrices: false,
-		getConversionRateAndFee: async function() {
-			return({
-				account: serverAccount,
-				convertedAmount: 100n,
-				cost: {
-					amount: 0n,
-					token: token1
-				}
-			});
-		}
-	});
-
-	await disabledServer.start();
-	const metadata = await disabledServer.serviceMetadata();
-	expect(metadata.operations.getMarketPrices).toBeUndefined();
-
-	const disabledResponse = await fetch(`${disabledServer.url}/api/getMarketPrices?quoteAssets=${encodeURIComponent(token1String)}&base=${encodeURIComponent(token2String)}`, {
-		method: 'GET',
-		headers: {
-			'Accept': 'application/json'
-		}
-	});
-	expect(disabledResponse.status).toBe(404);
-}, 30000);
-
-test('getMarketPrices scales the default reference amount until the price keeps its precision', async function() {
-	await using harness = await createFXTestHarness();
-	const { token1, token2, serverAccount, createServer } = harness;
-
-	const token1String = token1.publicKeyString.get();
-	const token2String = token2.publicKeyString.get();
-
 	/*
 	 * Like an 18 decimal place token priced in a 2 decimal place one at
 	 * 0.44: 1000 base units convert to 0, which used to drop the pair.
@@ -1415,6 +1381,32 @@ test('getMarketPrices scales the default reference amount until the price keeps 
 		}
 	});
 	expect(requestedAmounts.at(-1)).toBe(10n ** 21n);
+
+	await using disabledServer = createServer({
+		getMarketPrices: false,
+		getConversionRateAndFee: async function() {
+			return({
+				account: serverAccount,
+				convertedAmount: 100n,
+				cost: {
+					amount: 0n,
+					token: token1
+				}
+			});
+		}
+	});
+
+	await disabledServer.start();
+	const metadata = await disabledServer.serviceMetadata();
+	expect(metadata.operations.getMarketPrices).toBeUndefined();
+
+	const disabledResponse = await fetch(`${disabledServer.url}/api/getMarketPrices?quoteAssets=${encodeURIComponent(token1String)}&base=${encodeURIComponent(token2String)}`, {
+		method: 'GET',
+		headers: {
+			'Accept': 'application/json'
+		}
+	});
+	expect(disabledResponse.status).toBe(404);
 }, 30000);
 
 test('getMarketPrices omits or throws failed quote assets based on onQuoteError', async function() {

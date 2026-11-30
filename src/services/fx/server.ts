@@ -103,7 +103,7 @@ const MARKET_PRICE_DEFAULT_REFERENCE_AMOUNT = 1000n;
  * Smallest converted amount, in base asset base units, that a derived
  * price aims for: about six significant digits.
  */
-export const MARKET_PRICE_MINIMUM_CONVERTED_AMOUNT = 1_000_000n;
+const MARKET_PRICE_MINIMUM_CONVERTED_AMOUNT = 1_000_000n;
 
 const MARKET_PRICE_SCALE_FACTOR = 1000n;
 
@@ -142,16 +142,8 @@ export type KeetaFXAnchorMarketPricesConfig = {
 	cacheControl?: KeetaFXAnchorMarketPricesCacheControl;
 
 	/**
-	 * Reference quote amount, in base units of the quote asset, used
-	 * when deriving prices from estimate rate data. Ignored when `get`
-	 * is provided.
-	 *
-	 * When set, the estimate for exactly this amount becomes the ratio.
-	 * When omitted, the server starts at `1000n` and multiplies the
-	 * amount by 1000 until the converted amount has at least
-	 * {@link MARKET_PRICE_MINIMUM_CONVERTED_AMOUNT} base units, so
-	 * pairs with very different decimal places (e.g. 18 to 2) do not
-	 * round to zero.
+	 * Reference quote amount in base units. When omitted, it starts at 1000n and grows by 1000x until the converted amount is precise.
+	 * That can take up to 13 estimates per quote asset, so set `cacheControl` when estimates call an external API.
 	 */
 	referenceAmount?: bigint;
 
@@ -1398,15 +1390,15 @@ abstract class BaseKeetaNetFXAnchorHTTPServer<ConfigType extends SharedHTTPServe
 		};
 
 		const quoteAssetEntries = await Promise.all(request.quoteAssets.map(async (quoteAsset) => {
-			let ratio;
+			let sample;
 			try {
 				if (config.referenceAmount !== undefined) {
-					ratio = await estimate(quoteAsset, config.referenceAmount);
+					sample = await estimate(quoteAsset, config.referenceAmount);
 				} else {
-					ratio = await estimate(quoteAsset, MARKET_PRICE_DEFAULT_REFERENCE_AMOUNT);
-					for (let step = 0; step < MARKET_PRICE_MAX_SCALE_STEPS && ratio.convertedAmount < MARKET_PRICE_MINIMUM_CONVERTED_AMOUNT; step++) {
+					sample = await estimate(quoteAsset, MARKET_PRICE_DEFAULT_REFERENCE_AMOUNT);
+					for (let step = 0; step < MARKET_PRICE_MAX_SCALE_STEPS && sample.convertedAmount < MARKET_PRICE_MINIMUM_CONVERTED_AMOUNT; step++) {
 						try {
-							ratio = await estimate(quoteAsset, ratio.referenceAmount * MARKET_PRICE_SCALE_FACTOR);
+							sample = await estimate(quoteAsset, sample.referenceAmount * MARKET_PRICE_SCALE_FACTOR);
 						} catch (error) {
 							/*
 							 * A larger amount can fall outside the
@@ -1425,7 +1417,7 @@ abstract class BaseKeetaNetFXAnchorHTTPServer<ConfigType extends SharedHTTPServe
 				return(null);
 			}
 
-			const { referenceAmount, convertedAmount } = ratio;
+			const { referenceAmount, convertedAmount } = sample;
 			if (referenceAmount === 0n || convertedAmount === 0n) {
 				const error = new Error(`Invalid market price ratio for quote asset ${quoteAsset} against base ${request.base}: quote=${referenceAmount.toString()} base=${convertedAmount.toString()}`);
 				this.logger.error('GET /api/getMarketPrices', error.message);
