@@ -143,7 +143,7 @@ export type KeetaFXAnchorMarketPricesConfig = {
 
 	/**
 	 * Reference quote amount in base units. When omitted, it starts at 1000n and grows by 1000x until the converted amount is precise.
-	 * That can take up to 13 estimates per quote asset, so set `cacheControl` when estimates call an external API.
+	 * That can take up to 13 estimates per quote asset, so set `cacheControl` when estimates call an external API. Ignored when `get` is provided.
 	 */
 	referenceAmount?: bigint;
 
