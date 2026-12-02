@@ -3,11 +3,14 @@
  * contracts it sequences. It does not run them: representatives do, and
  * vote on the outcome (see the node's `docs/CONTRACTS.md`).
  *
- * Callers submit blocks they signed, carrying `CONTRACT_CALL` operations.
- * The sequencer gathers the blocks that arrive within a short window into
- * one staple, adds a `CONTRACT_ORDER` block on the chain of every contract
- * the calls touch (listing that contract's calls in the order they run),
- * and asks the representatives to vote on it. A call its contract refuses
+ * Callers submit blocks they signed, carrying `CONTRACT_CALL` operations
+ * that all call one contract. The sequencer gathers the submissions calling
+ * one contract that arrive within a short window into one staple, adds that
+ * contract's `CONTRACT_ORDER` block (listing the calls in the order they
+ * run) and an empty one pinning every contract whose state the calls list,
+ * and asks the representatives to vote on it. Representatives take those
+ * blocks in that one staple only, so no one else can build a competing
+ * staple from them. A call its contract refuses
  * still lands, as a failed call that pays its fee and gas and changes
  * nothing. If the representatives refuse a batch outright (a block the
  * ledger would not take), each submission is retried alone, so one bad
@@ -191,6 +194,8 @@ interface Call {
 interface Submission {
 	blocks: KeetaNetBlock[];
 	calls: Call[];
+	/** The contract every call calls: a staple runs the calls of one contract */
+	contract: string;
 	/** Every contract the calls touch: called, or owning state they list */
 	contracts: Set<string>;
 	resolve: (result: KeetaContractsAnchorSubmitResult) => void;
@@ -280,7 +285,12 @@ export class KeetaNetContractsAnchorHTTPServer extends KeetaAnchorMetadataServer
 		this.#sequenced.add(contract);
 	}
 
-	/** Decode and check submitted blocks, and find their calls. */
+	/**
+	 * Decode and check submitted blocks, and find their calls. Every block
+	 * calls a contract, and every call the same one: representatives vote
+	 * on a staple that orders calls only if it runs the calls of one
+	 * contract and holds nothing but the blocks carrying them.
+	 */
 	async #parse(encoded: string[]): Promise<Omit<Submission, 'resolve' | 'reject'>> {
 		if (encoded.length === 0 || encoded.length > MAX_SUBMITTED_BLOCKS) {
 			throw(new Errors.CallFailed({ kind: 'invalidBlock' }, `Submit 1 to ${MAX_SUBMITTED_BLOCKS} blocks`));
@@ -312,6 +322,9 @@ export class KeetaNetContractsAnchorHTTPServer extends KeetaAnchorMetadataServer
 				this.#refusedUntil.delete(caller);
 			}
 
+			if (!block.operations.some((operation) => operation.type === OperationType.CONTRACT_CALL)) {
+				throw(new Errors.CallFailed({ kind: 'invalidBlock' }, `Block ${block.hash.toString()} calls no contract: a staple that orders calls carries only the blocks holding them`));
+			}
 			for (const [operationIndex, operation] of block.operations.entries()) {
 				if (operation.type === OperationType.CONTRACT_ORDER) {
 					throw(new Errors.CallFailed({ kind: 'invalidBlock' }, 'Only the sequencer orders calls'));
@@ -337,14 +350,18 @@ export class KeetaNetContractsAnchorHTTPServer extends KeetaAnchorMetadataServer
 			blocks.push(block);
 		}
 
-		if (calls.length === 0) {
+		const [first] = calls;
+		if (first === undefined) {
 			throw(new Errors.CallFailed({ kind: 'invalidBlock' }, 'The blocks call no contract'));
+		}
+		if (calls.some((call) => call.contract !== first.contract)) {
+			throw(new Errors.CallFailed({ kind: 'invalidBlock' }, 'The calls of a submission call one contract: a staple runs the calls of one contract, so call one and have it invoke the others'));
 		}
 		for (const contract of contracts) {
 			await this.#assertSequenced(contract);
 		}
 
-		return({ blocks, calls, contracts });
+		return({ blocks, calls, contract: first.contract, contracts });
 	}
 
 	/** Refuse a block that does not pay the fee for its calls. */
@@ -394,21 +411,30 @@ export class KeetaNetContractsAnchorHTTPServer extends KeetaAnchorMetadataServer
 		});
 	}
 
-	/** Publish queued submissions, a batch at a time, until none are left. */
+	/**
+	 * Publish queued submissions, a batch at a time, until none are left. A
+	 * batch is the submissions calling the contract of the oldest one, in
+	 * the order they arrived.
+	 */
 	async #pump(): Promise<void> {
 		while (this.#queue.length > 0) {
 			await new Promise((resolve) => setTimeout(resolve, this.#batchWindowMs));
 
 			const batch: Submission[] = [];
 			let size = 0;
-			while (this.#queue.length > 0) {
-				const next = this.#queue[0];
+			const contract = this.#queue[0]?.contract;
+			for (let index = 0; index < this.#queue.length;) {
+				const next = this.#queue[index];
 				if (next === undefined || (batch.length > 0 && size + next.blocks.length > this.#maxBatchBlocks)) {
 					break;
 				}
+				if (next.contract !== contract) {
+					index++;
+					continue;
+				}
 				batch.push(next);
 				size += next.blocks.length;
-				this.#queue.shift();
+				this.#queue.splice(index, 1);
 			}
 
 			try {
@@ -472,6 +498,15 @@ export class KeetaNetContractsAnchorHTTPServer extends KeetaAnchorMetadataServer
 		await this.#waitForChains([...calls.keys()]);
 
 		/*
+		 * Representatives take the blocks in one order only: the callers'
+		 * blocks as the ordering first lists their calls (the order they
+		 * were submitted in), then the ordering of the contract called, then
+		 * the pins of the contracts whose state the calls list, by address.
+		 */
+		const called = batch[0]?.contract;
+		const contracts = [...calls.keys()].sort((a, b) => (a === called ? -1 : b === called ? 1 : a < b ? -1 : a > b ? 1 : 0));
+
+		/*
 		 * Contracts see their order block's date as the time, and
 		 * representatives refuse an ordering dated before the previous
 		 * block on the chain: never date one earlier than that, even if
@@ -479,7 +514,8 @@ export class KeetaNetContractsAnchorHTTPServer extends KeetaAnchorMetadataServer
 		 */
 		const now = Date.now();
 		const orders: KeetaNetBlock[] = [];
-		for (const [contract, ordered] of calls) {
+		for (const contract of contracts) {
+			const ordered = calls.get(contract) ?? [];
 			const references = ordered.map((call) => ({ block: call.block.hash, operationIndex: call.operationIndex }));
 			const operations: BlockJSONOperations[] = [];
 			for (let start = 0; start === 0 || start < references.length; start += MAX_CALLS_PER_ORDER) {
