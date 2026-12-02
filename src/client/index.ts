@@ -21,7 +21,7 @@ import KeetaNotificationAnchorClient from '../services/notification/client.js';
 import type {
 	KeetaNotificationAnchorClientConfig
 } from '../services/notification/client.js';
-import KeetaContractsAnchorClient from '../services/contracts/client.js';
+import KeetaContractsAnchorClient, { KeetaContractsAnchorProvider } from '../services/contracts/client.js';
 import type {
 	KeetaContractsAnchorClientConfig
 } from '../services/contracts/client.js';
@@ -62,6 +62,7 @@ export namespace Notification {
 export namespace Contracts {
 	export type ClientConfig = KeetaContractsAnchorClientConfig;
 	export const Client: typeof KeetaContractsAnchorClient = KeetaContractsAnchorClient;
+	export const Provider: typeof KeetaContractsAnchorProvider = KeetaContractsAnchorProvider;
 }
 
 export {
