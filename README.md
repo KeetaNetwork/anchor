@@ -1,7 +1,6 @@
 # @keetanetwork/anchor
 
 [![npm version](https://img.shields.io/npm/v/@keetanetwork/anchor.svg)](https://www.npmjs.com/package/@keetanetwork/anchor)
-[![Coverage](https://sonarcloud.io/api/project_badges/measure?project=KeetaPay_anchor&metric=coverage&token=628af58f03b821dbb0bb7e8f8104d0f3b832876d)](https://sonarcloud.io/summary/new_code?id=KeetaPay_anchor)
 
 The Keeta Network Anchor SDK for TypeScript: clients for using Anchor
 services (FX, asset movement, KYC, usernames, notifications) and the
