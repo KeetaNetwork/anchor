@@ -1,7 +1,31 @@
 {
 	"name": "@keetanetwork/anchor",
 	"version": "0.1.0",
-	"description": "KeetaNetwork Network Anchor",
+	"description": "Keeta Network Anchor SDK for TypeScript: FX, asset movement, KYC and username clients, plus the server toolkit for building Anchors.",
+	"keywords": [
+		"keeta",
+		"keeta-network",
+		"keetanet",
+		"anchor",
+		"anchor-sdk",
+		"blockchain",
+		"payments",
+		"fx",
+		"stablecoin",
+		"on-ramp",
+		"off-ramp",
+		"kyc",
+		"bridge",
+		"typescript"
+	],
+	"homepage": "https://github.com/KeetaNetwork/anchor#readme",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/KeetaNetwork/anchor.git"
+	},
+	"bugs": {
+		"url": "https://github.com/KeetaNetwork/anchor/issues"
+	},
 	"main": "client/index.js",
 	"scripts": {
 		"eslint": "eslint",

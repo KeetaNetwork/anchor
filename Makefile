@@ -76,11 +76,11 @@ dist/npm-shrinkwrap.json: package-lock.json package.json Makefile
 	jq --tab 'del(.. | .resolved?)' < dist/npm-shrinkwrap.json > dist/npm-shrinkwrap.json.new
 	mv dist/npm-shrinkwrap.json.new dist/npm-shrinkwrap.json
 
-dist/.done: $(shell find src -type f) $(GENERATED_FILES) dist/npm-shrinkwrap.json node_modules Makefile
+dist/.done: $(shell find src -type f) $(GENERATED_FILES) dist/npm-shrinkwrap.json node_modules README.md LICENSE Makefile
 	npm run tsc
 	find dist -type f -name '*.test.*' | xargs rm -f
 	rm -rf dist/lib/utils/tests
-	cp LICENSE dist/
+	cp LICENSE README.md dist/
 	@# Verify that "@keetanetwork/keetanet-node" is not listed in the
 	@# distribution files
 	@grep -r '@keetanetwork/keetanet-node' dist && (echo 'Error: @keetanetwork/keetanet-node should not be included in the distribution files' >&2; exit 1) || :
