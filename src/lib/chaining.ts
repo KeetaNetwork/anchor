@@ -229,9 +229,10 @@ export interface AnchorChainingConfig {
 	 * Allow paths in which a step after the first needs the user to sign
 	 * a Keeta block (an FX exchange, or a send from the user's account to
 	 * an anchor), such as FX then FX, or a bridge back to Keeta then a
-	 * swap. Off by default: such a plan can stop half finished when that
-	 * signature never happens, so path search, asset listings and path
-	 * validation leave these paths out.
+	 * swap. Such a plan can stop half finished when that signature never
+	 * happens. On by default to keep existing behavior; set it to false
+	 * to have path search, asset listings and path validation leave these
+	 * paths out.
 	 */
 	allowMidPlanUserSignatures?: boolean;
 }
@@ -296,7 +297,7 @@ function isFXLikeNode(node: GraphNodeLike): boolean {
  * or a send from the user's Keeta account (a Keeta-source asset movement
  * is always a user send, never persistent forwarding; see stepUsesPFR).
  * Only the first step of a plan may need one unless
- * allowMidPlanUserSignatures is set: a later one runs after an earlier
+ * allowMidPlanUserSignatures is false: a later one runs after an earlier
  * step settles and fails when the user is not there to sign it.
  */
 // TODO: narrow this once a later step can be funded without the user. A
@@ -315,8 +316,8 @@ function requiresUserKeetaSignature(step: AnchorChainingStepLike): boolean {
 
 /**
  * Whether `next` may directly follow `prev` in a path. Chaining one FX
- * anchor to itself is pointless, and unless allowMidPlanUserSignatures is
- * set, no step after the first may need the user to sign a Keeta block.
+ * anchor to itself is pointless, and when allowMidPlanUserSignatures is
+ * false, no step after the first may need the user to sign a Keeta block.
  */
 function canFollow(prev: GraphNodeLike, next: GraphNodeLike, allowMidPlanUserSignatures: boolean): boolean {
 	if (prev.type === 'fx' && next.type === 'fx' && prev.providerID === next.providerID) {
@@ -340,7 +341,7 @@ function canFollowInDirection(node: GraphNodeLike, neighbor: GraphNodeLike, dire
 
 /**
  * Throws when a step after the first needs the user to sign a Keeta block,
- * unless allowMidPlanUserSignatures is set.
+ * when allowMidPlanUserSignatures is false.
  */
 function assertNoMidPlanUserSignature(path: AnchorChainingStepLike[], allowMidPlanUserSignatures: boolean): void {
 	if (allowMidPlanUserSignatures) {
@@ -827,7 +828,7 @@ class AnchorGraph {
 		this.resolver = args.resolver;
 		this.client = args.client;
 		this.logger = args.logger;
-		this.#allowMidPlanUserSignatures = args.allowMidPlanUserSignatures === true;
+		this.#allowMidPlanUserSignatures = args.allowMidPlanUserSignatures !== false;
 		this.assetMovementClient = new KeetaAssetMovementAnchorClient(this.client, {
 			resolver: this.resolver,
 			...(this.logger ? { logger: this.logger } : {})
@@ -3819,7 +3820,7 @@ export class AnchorChaining {
 	constructor(config: AnchorChainingConfig) {
 		this.client = config.client;
 		this.fxDefaultLimits = config.fxDefaultLimits;
-		this.allowMidPlanUserSignatures = config.allowMidPlanUserSignatures === true;
+		this.allowMidPlanUserSignatures = config.allowMidPlanUserSignatures !== false;
 		if (config.resolver) {
 			this.resolver = config.resolver;
 		} else {
