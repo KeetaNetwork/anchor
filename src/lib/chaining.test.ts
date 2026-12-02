@@ -1447,8 +1447,7 @@ test('Asset Movement Chaining Test', async function({ expect }) {
 
 	const anchorChaining = new AnchorChaining({
 		client: client,
-		resolver,
-		allowMidPlanUserSignatures: true
+		resolver
 	});
 
 	const paths = await anchorChaining.getPaths({
@@ -1502,7 +1501,7 @@ test('Asset Movement Chaining Test', async function({ expect }) {
 	])).toEqual(toJSONSerializable(path.path));
 });
 
-async function createChainingTestHarness(options: { includeSwapAnchor?: boolean; allowMidPlanUserSignatures?: boolean; } = {}) {
+async function createChainingTestHarness(options: { includeSwapAnchor?: boolean; } = {}) {
 	const account = KeetaNet.lib.Account.fromSeed(KeetaNet.lib.Account.generateRandomSeed(), 0);
 	const { userClient: client, fees } = await createNodeAndClient(account);
 
@@ -1709,12 +1708,7 @@ async function createChainingTestHarness(options: { includeSwapAnchor?: boolean;
 
 	const anchorChaining = new AnchorChaining({
 		client,
-		resolver: new Resolver({ root: client.account, client, trustedCAs: [] }),
-		/*
-		 * The fixture's routes swap and then send to an anchor (two user
-		 * signatures), so the tests built on it opt in unless they ask not to
-		 */
-		allowMidPlanUserSignatures: options.allowMidPlanUserSignatures ?? true
+		resolver: new Resolver({ root: client.account, client, trustedCAs: [] })
 	});
 
 	const getPathVia = async (fxProviderID: 'FXOne' | 'FXTwo', affinity: 'to' | 'from' = 'from') => {
@@ -3044,7 +3038,7 @@ async function executeWithFee(fee: (from: TokenAddress, baseToken: TokenAddress)
 		return({ ...quote, cost: fee(from, h.client.baseToken) });
 	});
 
-	const chaining = fxDefaultLimits === undefined ? h.anchorChaining : new AnchorChaining({ client: h.client, resolver: h.anchorChaining['resolver'], fxDefaultLimits, allowMidPlanUserSignatures: true });
+	const chaining = fxDefaultLimits === undefined ? h.anchorChaining : new AnchorChaining({ client: h.client, resolver: h.anchorChaining['resolver'], fxDefaultLimits });
 	const results = await chaining.getPlans({
 		source: { asset: h.tokens.USDC, location: h.keetaLocation, value: 100n, rail: 'KEETA_SEND' },
 		destination: { asset: 'EUR', location: 'bank-account:iban-swift', recipient: h.client.account.publicKeyString.get(), rail: 'SEPA_PUSH' }
@@ -3622,9 +3616,8 @@ describe('AnchorChainingAssetInfo metadata', function() {
 		const withoutOptIn = await strict.graph.listAssetsWithMetadata(filter);
 		expect(findExternalAsset(withoutOptIn, h.usdcEvmId)).toBeUndefined();
 
-		const allowed = new AnchorChaining({ client: h.client, resolver: h.anchorChaining['resolver'], allowMidPlanUserSignatures: true });
-		const withOptIn = await allowed.graph.listAssetsWithMetadata(filter);
-		expect(findExternalAsset(withOptIn, h.usdcEvmId)).toBeDefined();
+		const byDefault = await h.anchorChaining.graph.listAssetsWithMetadata(filter);
+		expect(findExternalAsset(byDefault, h.usdcEvmId)).toBeDefined();
 	});
 
 	test('getAssetMovementProvidersForAsset returns all providers supporting an asset/location', async function() {
@@ -4347,11 +4340,11 @@ describe('Generic Test Cases', function() {
 		});
 
 		const resolver = new Resolver({ root: client.account, client, trustedCAs: [] });
-		const anchorChaining = new AnchorChaining({ client, resolver, allowMidPlanUserSignatures: false });
-		const anchorChainingAllowMidPlan = new AnchorChaining({ client, resolver, allowMidPlanUserSignatures: true });
+		const anchorChaining = new AnchorChaining({ client, resolver });
+		const anchorChainingStrict = new AnchorChaining({ client, resolver, allowMidPlanUserSignatures: false });
 
 		return({
-			client, fees, tokens, keetaLocation, anchorChaining, anchorChainingAllowMidPlan, giveTokens, symbolOf,
+			client, fees, tokens, keetaLocation, anchorChaining, anchorChainingStrict, giveTokens, symbolOf,
 			recipient: client.account.publicKeyString.get(),
 			[Symbol.asyncDispose]: async function() {
 				await am1[Symbol.asyncDispose]?.();
@@ -4379,7 +4372,7 @@ describe('Generic Test Cases', function() {
 		legModes?: LegMode[];
 		/**
 		 * True when a leg after the first needs the user to sign a Keeta
-		 * block, so the path is only found with allowMidPlanUserSignatures
+		 * block, so the path is left out when allowMidPlanUserSignatures is false
 		 */
 		midPlanUserSignature?: boolean;
 	};
@@ -4608,11 +4601,10 @@ describe('Generic Test Cases', function() {
 		// 1. Routing: a path matching the expected legs must exist, and it must
 		//    be the same regardless of fees/leg-mode (expectedLegs is fixed).
 		if (tc.midPlanUserSignature === true) {
-			const excluded = await w.anchorChaining.getPaths(request);
+			const excluded = await w.anchorChainingStrict.getPaths(request);
 			expect(excluded?.some((p) => legsEqual(pathSignature(p, w), tc.expectedLegs)) ?? false).toBe(false);
 		}
-		const chaining = tc.midPlanUserSignature === true ? w.anchorChainingAllowMidPlan : w.anchorChaining;
-		const paths = await chaining.getPaths(request);
+		const paths = await w.anchorChaining.getPaths(request);
 		if (!paths) {
 			throw(new Error(`No paths found`));
 		}
@@ -5992,7 +5984,7 @@ describe('Keeta-to-keeta swap chaining (persistent-forwarding regression)', func
 	}
 
 	test('plans EUR -> USD -> CAD as two managed sends, not a forwarded step', async function() {
-		await using h = await createKeetaSwapHarness({ allowMidPlanUserSignatures: true });
+		await using h = await createKeetaSwapHarness();
 
 		const path = await h.getEurToCadPath();
 
@@ -6010,7 +6002,7 @@ describe('Keeta-to-keeta swap chaining (persistent-forwarding regression)', func
 	});
 
 	test('executes EUR -> USD -> CAD with two user sends (the second send is not skipped)', async function() {
-		await using h = await createKeetaSwapHarness({ allowMidPlanUserSignatures: true });
+		await using h = await createKeetaSwapHarness();
 		await h.giveTokens(h.client.account, 1_000_000n, h.tokens.EUR);
 		await h.giveTokens(h.client.account, 1_000_000n, h.tokens.USD);
 
@@ -6061,7 +6053,7 @@ describe('Keeta-to-keeta swap chaining (persistent-forwarding regression)', func
 
 	test('lists only single-swap destinations when mid-plan user signatures are disabled', async function() {
 		await using h = await createKeetaSwapHarness({ allowMidPlanUserSignatures: false });
-		await using allowed = await createKeetaSwapHarness({ allowMidPlanUserSignatures: true });
+		await using allowed = await createKeetaSwapHarness();
 
 		const fromEur = await h.anchorChaining.graph.listAssets({ from: { asset: h.tokens.EUR, location: h.keetaLocation }});
 		expect(assetKeysOf(fromEur)).not.toContain(h.tokens.CAD.publicKeyString.get());
@@ -6076,7 +6068,7 @@ describe('Keeta-to-keeta swap chaining (persistent-forwarding regression)', func
 	});
 
 	test('validate rejects a path that needs a mid-plan user signature unless allowed', async function() {
-		await using allowed = await createKeetaSwapHarness({ allowMidPlanUserSignatures: true });
+		await using allowed = await createKeetaSwapHarness();
 		const path = await allowed.getEurToCadPath();
 		expect(path.validate()).toEqual({ valid: true });
 
