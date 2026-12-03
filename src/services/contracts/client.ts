@@ -78,10 +78,16 @@ export interface KeetaContractsAnchorCallResult {
 export interface KeetaContractsAnchorDeployInput {
 	/** An sBPF v3 ELF file */
 	code: Uint8Array;
-	/** The sequencer that will order the contract's calls; it cannot be changed later */
+	/** The sequencer that will order the contract's calls; only the admin, if any, can replace it */
 	sequencer: KeetaContractsAnchorProvider | KeetaNetAccount | string;
 	/** Account allowed to upgrade the contract */
 	admin?: KeetaNetAccount | string;
+	/**
+	 * Whether the contract may create tokens (false by default). The network
+	 * must let everyone create tokens when the deploy is voted on; taking
+	 * that back later does not stop this contract.
+	 */
+	createsTokens?: boolean;
 }
 
 function address(account: KeetaNetAccount | string): string {
@@ -320,6 +326,7 @@ export class KeetaContractsAnchorClient {
 				contract,
 				code: Buffer.from(input.code),
 				sequencer: toAccount(sequencer),
+				createsTokens: input.createsTokens === true,
 				...(input.admin !== undefined ? { admin: toAccount(input.admin) } : {})
 			}]);
 			const published = await this.client.client.transmit([block], this.client.config.generateFeeBlock !== undefined ? { generateFeeBlock: this.client.config.generateFeeBlock } : {});

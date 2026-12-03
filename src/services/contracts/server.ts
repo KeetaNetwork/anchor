@@ -313,7 +313,15 @@ export class KeetaNetContractsAnchorHTTPServer extends KeetaAnchorMetadataServer
 	 * sequencer ends this one's part.
 	 */
 	async #revision(contract: string): Promise<bigint> {
-		const record = await this.#client.client.getContract(contract);
+		/*
+		 * The latest revision any representative has: an admin can give an
+		 * upgrade to some representatives only. The others answer as behind
+		 * on the admin's chain, and the client then syncs them on it.
+		 */
+		const client = this.#client.client;
+		const records = await Promise.all(client.representatives.map(async (rep) => await client.getContract(contract, rep).catch(() => null)));
+		let record = records.reduce((latest, entry) => (entry !== null && (latest === null || entry.revision > latest.revision) ? entry : latest), null);
+		record ??= await client.getContract(contract);
 		if (record === null) {
 			throw(new Errors.CallFailed({ kind: 'notSequenced' }, `${contract} is not a contract`));
 		}

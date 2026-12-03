@@ -48,7 +48,7 @@ interface Network {
 	block(signer: KeyPairAccount, operations: BlockJSONOperations[], account?: Account): Promise<Block>;
 	/** Votes from every representative, applied to `to` (every representative by default) */
 	staple(blocks: Block[], to?: LocalNodeWithPrivateKey[]): Promise<NodeVoteStaple>;
-	deploy(creator: KeyPairAccount, code: Buffer): Promise<string>;
+	deploy(creator: KeyPairAccount, code: Buffer, admin?: Account): Promise<string>;
 	/** The sequencer as `account` reaches it, with its contracts client */
 	as(account: KeyPairAccount): { contracts: KeetaContractsAnchorClient; provider: KeetaContractsAnchorProvider; };
 }
@@ -121,10 +121,10 @@ async function network(): Promise<Network> {
 		server,
 		block,
 		staple,
-		async deploy(creator, code) {
+		async deploy(creator, code, admin) {
 			const head = await first.ledger.getHeadBlock(toNodeAccount(creator), 'main');
 			const contract = creator.generateIdentifier(KeetaNet.lib.Account.AccountKeyAlgorithm.STORAGE, head?.hash.toString() ?? KeetaNet.lib.Block.NO_PREVIOUS, 0);
-			await staple([await block(creator, [{ type: KeetaNet.lib.Block.OperationType.CONTRACT_DEPLOY, contract, code, sequencer }])]);
+			await staple([await block(creator, [{ type: KeetaNet.lib.Block.OperationType.CONTRACT_DEPLOY, contract, code, sequencer, ...(admin === undefined ? {} : { admin }) }])]);
 			return(contract.publicKeyString.get());
 		},
 		as(caller) {
@@ -160,6 +160,29 @@ contractTest('the sequencer waits for a representative that is behind, instead o
 	for (const node of on.nodes) {
 		expect((await node.ledger.getContractState(KeetaNetNode.lib.Account.fromPublicKeyString(contract), stateId('counter'))).version).toBe(1n);
 	}
+}, 120_000);
+
+contractTest('an upgrade its admin gave one representative only reaches the other when the sequencer runs a call', async () => {
+	const on = await network();
+	const [nodeA, nodeB] = on.nodes;
+	if (nodeA === undefined || nodeB === undefined) {
+		throw(new Error('no representatives'));
+	}
+	const alice = newAccount();
+	const contract = await on.deploy(alice, program('keeta_probe'), alice);
+	const nodeContract = KeetaNetNode.lib.Account.fromPublicKeyString(contract);
+
+	// Alice gets an upgrade final (handing the contract to a new admin) and gives its staple to A alone.
+	const upgrading = await on.block(alice, [{ type: KeetaNet.lib.Block.OperationType.CONTRACT_UPGRADE, contract, revision: 1n, admin: newAccount() }]);
+	await on.staple([upgrading], [nodeA]);
+	expect((await nodeB.ledger.getContract(nodeContract))?.revision).toBe(0n);
+
+	// The sequencer names the latest revision any representative has; B answers that it is behind on alice's chain,
+	// so the client syncs it on that chain, and the call runs.
+	// (Bob calls: a call of alice's would build on the upgrade, and catch B up on her chain anyway.)
+	const result = await on.as(newAccount()).provider.call({ instruction: instruction(contract, [{ name: 'counter', writable: true }], probe.increment(0)) });
+	expect(result.writes[0]?.version).toBe(1n);
+	expect((await nodeB.ledger.getContract(nodeContract))?.revision).toBe(1n);
 }, 120_000);
 
 contractTest('a call its contract refuses lands as a failed call, holding no chain', async () => {
