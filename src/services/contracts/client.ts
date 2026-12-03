@@ -54,7 +54,9 @@ export interface KeetaContractsAnchorCallInput {
 	/**
 	 * The latest time the call may run (ten minutes from now by default):
 	 * if the sequencer has not claimed its funds by then, the caller can
-	 * take them back with `refund`, with no sequencer needed
+	 * take them back with `refund`, with no sequencer needed. A sequencer
+	 * takes a call only with at least its claim allowance plus the
+	 * network's tolerance for block dates left (six minutes by default).
 	 */
 	validUntil?: Date;
 	/** The sequencer's fee for ordering the call, sent to it in the same block (`KeetaContractsAnchorProvider.call` adds it) */

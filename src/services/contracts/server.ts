@@ -10,7 +10,8 @@
  *    the calls become final, and nothing runs. A caller that forked its
  *    chain only holds its own. Then it claims each call's funds from the
  *    call's escrow account, which it must do before the call expires;
- *    after that, the caller can take them back itself.
+ *    after that, the caller can take them back itself. It takes only calls
+ *    that may run long enough for the claim always to come first.
  * 2. Runs the calls: it gathers the submissions calling one contract that
  *    became final within a short window, and publishes a staple of its
  *    own blocks only, that contract's `CONTRACT_ORDER` (listing the calls
@@ -86,11 +87,10 @@ const DEFAULT_CATCH_UP_MS = 3_000;
 const VOTE_EXPIRY_SLOP_MS = 60_000;
 
 /**
- * How long before a call expires the sequencer must have it, in
- * milliseconds: it claims a call's funds as soon as the call is final, well
- * before its caller can take them back, so the two never race.
+ * How long the sequencer allows itself, by default, to make a call final
+ * and claim its funds, in milliseconds.
  */
-const MIN_VALID_FOR_MS = 60_000;
+const DEFAULT_CLAIM_ALLOWANCE_MS = 60_000;
 
 /** How often to ask representatives that are behind again, in milliseconds. */
 const RETRY_INTERVAL_MS = 100;
@@ -182,6 +182,15 @@ export interface KeetaAnchorContractsServerConfig extends KeetaAnchorMetadataSer
 	/** How long to wait for representatives that are behind, in milliseconds (3000 by default). */
 	catchUpMs?: number;
 	/**
+	 * How long it allows itself to make a call final and claim its funds,
+	 * in milliseconds (60,000 by default). It takes a call only if the call
+	 * may run for at least this long plus the network's tolerance for block
+	 * dates (`Block.DATE_TOLERANCE_MS`): a caller can get a refund voted on
+	 * that long before the call expires, so this way the claim always comes
+	 * first.
+	 */
+	claimAllowanceMs?: number;
+	/**
 	 * What each call costs its caller, so that none is free: `perCall` for
 	 * each `CONTRACT_CALL` in a block plus `perGas` for each unit of its gas
 	 * limit, in atomic units of `token` (the network's base token by
@@ -239,6 +248,8 @@ export class KeetaNetContractsAnchorHTTPServer extends KeetaAnchorMetadataServer
 	readonly #maxBatchBlocks: number;
 	readonly #maxQueuedBlocks: number;
 	readonly #catchUpMs: number;
+	/** The least time a call must have left to run when submitted, in milliseconds */
+	readonly #minValidForMs: number;
 	readonly #fee: { token: KeetaNetAccount; perCall: bigint; perGas: bigint; } | undefined;
 	/**
 	 * Contract chains held by temporary votes for an ordering that did not
@@ -270,6 +281,7 @@ export class KeetaNetContractsAnchorHTTPServer extends KeetaAnchorMetadataServer
 		this.#maxBatchBlocks = config.maxBatchBlocks ?? DEFAULT_MAX_BATCH_BLOCKS;
 		this.#maxQueuedBlocks = config.maxQueuedBlocks ?? DEFAULT_MAX_QUEUED_BLOCKS;
 		this.#catchUpMs = config.catchUpMs ?? DEFAULT_CATCH_UP_MS;
+		this.#minValidForMs = KeetaNet.lib.Block.DATE_TOLERANCE_MS + (config.claimAllowanceMs ?? DEFAULT_CLAIM_ALLOWANCE_MS);
 		this.#fee = config.fee === undefined ? undefined : { ...config.fee, token: config.fee.token ?? config.client.baseToken };
 	}
 
@@ -354,8 +366,8 @@ export class KeetaNetContractsAnchorHTTPServer extends KeetaAnchorMetadataServer
 				}
 
 				const contract = operation.contract.publicKeyString.get();
-				if (operation.validUntil.valueOf() < Date.now() + MIN_VALID_FOR_MS) {
-					throw(new Errors.CallFailed({ kind: 'invalidBlock' }, `The call at ${operationIndex} may run until ${operation.validUntil.toISOString()}: the sequencer takes calls with at least ${MIN_VALID_FOR_MS / 1000} seconds to run`));
+				if (operation.validUntil.valueOf() < Date.now() + this.#minValidForMs) {
+					throw(new Errors.CallFailed({ kind: 'invalidBlock' }, `The call at ${operationIndex} may run until ${operation.validUntil.toISOString()}: the sequencer takes calls with at least ${this.#minValidForMs / 1000} seconds to run`));
 				}
 				calls.push({ block, operationIndex, contract });
 				contracts.add(contract);
