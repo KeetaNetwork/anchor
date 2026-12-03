@@ -885,7 +885,7 @@ export abstract class KeetaAnchorQueueRunner<UserRequest = unknown, UserResult =
 		}
 
 		/* Ensure the sequential lock entry exists */
-		this.initializePromise = (async () => {
+		const initialization = (async () => {
 			/*
 			 * We store `null` as the request value because we
 			 * don't have anything better to store -- it's not
@@ -899,8 +899,21 @@ export abstract class KeetaAnchorQueueRunner<UserRequest = unknown, UserResult =
 				status: '@internal'
 			});
 		})();
+		this.initializePromise = initialization;
 
-		return(await this.initializePromise);
+		try {
+			await initialization;
+		} catch (error: unknown) {
+			/*
+			 * Forget the failure so the next call initializes again;
+			 * otherwise a runner whose first call came while the
+			 * queue storage was unreachable (e.g., during database
+			 * maintenance) would fail every later call with this
+			 * same error
+			 */
+			this.initializePromise = undefined;
+			throw(error);
+		}
 	}
 
 	protected setConfiguration(parameters: Partial<KeetaAnchorQueueRunnerConfigurationObject>): void {

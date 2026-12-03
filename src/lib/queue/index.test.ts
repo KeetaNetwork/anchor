@@ -927,6 +927,46 @@ test('Maintenance writes the runner lock only to release a stale lock', async fu
 	expect((await queue.get(lockID))?.status).toBe('@internal');
 });
 
+test('A runner initializes again after its first storage call fails', async function() {
+	await using queue = new KeetaAnchorQueueStorageDriverMemory({
+		id: 'runner-initialize-retry-test',
+		logger: logger
+	});
+
+	await using runner = new KeetaAnchorQueueRunnerJSONConfigProc<{ key: string }, string>({
+		id: 'runner-initialize-retry-test-runner',
+		queue: queue,
+		logger: logger,
+		processor: async function() {
+			return({ status: 'completed', output: 'done' });
+		}
+	});
+
+	/*
+	 * The first write (the runner lock entry) fails the way an
+	 * unreachable database does; later writes reach the storage
+	 */
+	const unreachable = Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' });
+	const add = vi.spyOn(queue, 'add').mockRejectedValueOnce(unreachable);
+
+	/* Calls made while the first initialization is running share its failure */
+	const concurrent = await Promise.allSettled([
+		runner.add({ key: 'first' }),
+		runner.maintain()
+	]);
+	expect(concurrent).toMatchObject([
+		{ status: 'rejected', reason: unreachable },
+		{ status: 'rejected', reason: unreachable }
+	]);
+	expect(add).toHaveBeenCalledTimes(1);
+
+	const id = await runner.add({ key: 'after-recovery' });
+	await runner.run();
+	const entry = await runner.get(id);
+	expect(entry?.status).toBe('completed');
+	expect(entry?.output).toBe('done');
+});
+
 test('A processor that throws or times out keeps the stored output', async function() {
 	await using queue = new KeetaAnchorQueueStorageDriverMemory({
 		id: 'keep-output-test',
