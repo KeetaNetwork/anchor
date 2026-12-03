@@ -205,10 +205,16 @@ export default class KeetaAnchorQueueStorageDriverPostgres<QueueRequest extends 
 			return(pool);
 		}
 
-		this.dbInitializationPromise = (async () => {
+		const initialization = (async () => {
 			logger?.debug('Initializing DB schema for queue storage driver on tables', [this.tableNameEntries, this.tableNameIdempotentKeys]);
 
 			const client = await pool.connect();
+			/*
+			 * A failed migration may leave this client inside an
+			 * aborted transaction, so it is destroyed rather than
+			 * returned to the pool
+			 */
+			let destroyClient = false;
 			try {
 				/*
 				 * Random lock key (32-bit integer), to ensure
@@ -357,16 +363,31 @@ export default class KeetaAnchorQueueStorageDriverPostgres<QueueRequest extends 
 						logger?.debug('Failed to explicitly release advisory lock (will auto-release on disconnect):', unlockError);
 					}
 				}
+			} catch (error: unknown) {
+				destroyClient = true;
+				throw(error);
 			} finally {
-				client.release();
+				client.release(destroyClient);
 			}
 
 			logger?.debug('Completed DB schema initialization for queue storage driver');
 
 			return(true);
 		})();
+		this.dbInitializationPromise = initialization;
 
-		await this.dbInitializationPromise;
+		try {
+			await initialization;
+		} catch (error: unknown) {
+			/*
+			 * Forget the failure so the next operation initializes
+			 * again; otherwise a database that was briefly
+			 * unreachable (e.g., during maintenance) would fail
+			 * every later operation with this same error
+			 */
+			this.dbInitializationPromise = null;
+			throw(error);
+		}
 
 		return(pool);
 	}

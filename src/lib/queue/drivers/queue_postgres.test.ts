@@ -1,4 +1,4 @@
-// cspell:ignore autovacuum regclass reloptions lpad indexname tablename
+// cspell:ignore NOLOGIN autovacuum regclass reloptions lpad indexname tablename
 import { suite, test, expect } from 'vitest';
 import * as pg from 'pg';
 import { getTestingPostgresConfig } from '../../utils/tests/postgres.js';
@@ -370,5 +370,67 @@ suite.skipIf(postgresConfig === null)('Postgres Driver Schema', function() {
 				}
 			}));
 		}).toThrow(`Invalid tablePrefix: must be at most ${MaxTablePrefixLength} bytes`);
+	});
+});
+
+suite.skipIf(postgresConfig === null)('Postgres Driver Initialization', function() {
+	test('Initializes Once The Database Accepts Connections Again', async function() {
+		await using tables = await useTables();
+
+		/*
+		 * A role that cannot log in yet makes every connection fail
+		 * the way an unreachable database does, until it is allowed
+		 */
+		const role = `${tables.prefix}_role`;
+		const password = crypto.randomUUID();
+		await tables.pool.query(`CREATE ROLE ${role} NOLOGIN PASSWORD '${password}'`);
+		await using roleCleanup = {
+			[Symbol.asyncDispose]: async function() {
+				await tables.pool.query(`DROP OWNED BY ${role}`);
+				await tables.pool.query(`DROP ROLE ${role}`);
+			}
+		};
+		void roleCleanup;
+		await tables.pool.query(`GRANT USAGE, CREATE ON SCHEMA public TO ${role}`);
+
+		if (postgresConfig === null) {
+			throw(new Error('internal error: Postgres configuration not available'));
+		}
+		const rolePool = new pg.Pool({ host: postgresConfig.host, port: postgresConfig.port, user: role, password: password, database: postgresConfig.user });
+		await using rolePoolCleanup = {
+			[Symbol.asyncDispose]: async function() {
+				await rolePool.end();
+			}
+		};
+		void rolePoolCleanup;
+
+		await using queue = new KeetaAnchorQueueStorageDriverPostgres({
+			tablePrefix: tables.prefix,
+			pool: async function() {
+				return(rolePool);
+			}
+		});
+
+		const firstFailure = await queue.add({ key: 'first' }).catch(function(error: unknown) {
+			return(error);
+		});
+		expect(firstFailure).toMatchObject({ code: '28000' });
+
+		/*
+		 * Each attempt reaches the database again rather than
+		 * repeating the first failure
+		 */
+		const secondFailure = await queue.add({ key: 'second' }).catch(function(error: unknown) {
+			return(error);
+		});
+		expect(secondFailure).toMatchObject({ code: '28000' });
+		expect(secondFailure).not.toBe(firstFailure);
+
+		await tables.pool.query(`ALTER ROLE ${role} LOGIN`);
+
+		const id = await queue.add({ key: 'after-recovery' });
+		const entry = await queue.get(id);
+		expect(entry?.request).toEqual({ key: 'after-recovery' });
+		expect(await queue.query({ status: 'pending' })).toHaveLength(1);
 	});
 });
