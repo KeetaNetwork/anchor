@@ -54,9 +54,9 @@ export interface KeetaContractsAnchorCallInput {
 
 /** What a call did: the representatives' outcome, decoded. */
 export interface KeetaContractsAnchorCallResult {
-	/** Hashes of the published staple's blocks, in order */
+	/** Hashes of the blocks of the staple that ran the call (the sequencer's orderings), in order */
 	blocks: Hex[];
-	/** The block carrying the call */
+	/** The block carrying the call, final before the call ran */
 	block: Hex;
 	gasUsed: bigint;
 	returnData: Buffer;
@@ -115,9 +115,10 @@ export class KeetaContractsAnchorProvider {
 	}
 
 	/**
-	 * Submit signed blocks carrying contract calls. The sequencer orders
-	 * them, and returns once the network has published them, with the
-	 * outcome of their calls.
+	 * Submit signed blocks carrying contract calls. The sequencer publishes
+	 * them, runs their calls once they are final, and returns once the
+	 * network has published the staple that ran them, with the outcome of
+	 * their calls (and any payouts delivered).
 	 */
 	async submit(blocks: KeetaNetBlock[]): Promise<KeetaContractsAnchorSubmitResult> {
 		const response = await fetch(this.#url('submit'), {
@@ -162,7 +163,7 @@ export class KeetaContractsAnchorProvider {
 				throw(new Error('The sequencer did not report the call\'s outcome'));
 			}
 			if (outcome.failure !== undefined) {
-				throw(new Errors.CallFailed({ kind: 'reverted' }, `The contract refused the call (${outcome.failure.kind}): ${outcome.failure.message}. It still landed in block ${outcome.block} and paid its fee and gas; it changed nothing.`));
+				throw(new Errors.CallFailed({ kind: 'reverted' }, `The contract refused the call (${outcome.failure.kind}): ${outcome.failure.message}. Its block ${outcome.block} still landed, and the call paid its fee and gas, changed nothing, and paid its funds back.`));
 			}
 
 			return({

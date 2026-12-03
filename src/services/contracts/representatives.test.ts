@@ -1,8 +1,7 @@
 /**
  * The sequencer on a network of two representatives with half the voting
  * weight each, so every staple needs both votes: a representative that is
- * behind, a refused call, and a caller forking its chain between the
- * quotes and the votes.
+ * behind, a refused call, and a caller forking its chain.
  */
 import { afterEach, expect } from 'vitest';
 import { createTestNode, testingNetworkId } from '@keetanetwork/keetanet-node/dist/lib/utils/helper_testing.js';
@@ -180,36 +179,21 @@ contractTest('a call its contract refuses lands as a failed call, holding no cha
 	expect(Date.now() - started).toBeLessThan(3_000);
 }, 120_000);
 
-contractTest('a caller forking its chain between the quotes and the votes holds the contract only until the votes expire', async () => {
+contractTest('a caller forking its chain holds only its own chain, never the contract', async () => {
 	const on = await network();
 	const [, nodeB] = on.nodes;
 	const [alice, bob] = [newAccount(), newAccount()];
 	const contract = await on.deploy(alice, program('keeta_probe'));
 	const counter = instruction(contract, [{ name: 'counter', writable: true }], probe.increment(0));
 
-	// Bob's call passes the quotes; then, before the votes, he gets one
-	// representative to vote for a competing block on his chain.
-	const original = on.client.voteEach.bind(on.client);
-	let forked = false;
-	on.client.voteEach = async (...args: Parameters<typeof original>) => {
-		if (!forked) {
-			forked = true;
-			await nodeB?.ledger.vote([toNodeBlock(await on.block(bob, [{ type: KeetaNet.lib.Block.OperationType.SET_REP, to: on.sequencer }]))]);
-		}
-		return(await original(...args));
-	};
+	// Bob gets one representative to vote for a block on his chain, then submits a call in another block on the same
+	// previous: his call's own staple cannot reach quorum, and is refused.
+	await nodeB?.ledger.vote([toNodeBlock(await on.block(bob, [{ type: KeetaNet.lib.Block.OperationType.SET_REP, to: on.sequencer }]))]);
 	await expect(on.as(bob).provider.call({ instruction: counter })).rejects.toThrow(/successor/u);
 
-	// Bob is refused for a while, without waiting.
-	await expect(on.as(bob).provider.call({ instruction: counter })).rejects.toThrow(/forked its chain/u);
-
-	// The other representative's vote holds the contract's chain until it
-	// expires (10 s, plus the minute of slop votes get for clock skew); the
-	// sequencer waits that out rather than build a competing ordering it
-	// would refuse.
+	// His fork holds his chain alone: nothing of his is in the staples that run calls, so alice's call runs at once.
 	const started = Date.now();
 	const result = await on.as(alice).provider.call({ instruction: counter });
 	expect(result.writes[0]?.version).toBe(1n);
-	expect(Date.now() - started).toBeGreaterThan(55_000);
-	expect(Date.now() - started).toBeLessThan(90_000);
-}, 180_000);
+	expect(Date.now() - started).toBeLessThan(10_000);
+}, 120_000);
