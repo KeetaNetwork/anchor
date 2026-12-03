@@ -210,9 +210,11 @@ export default class KeetaAnchorQueueStorageDriverPostgres<QueueRequest extends 
 
 			const client = await pool.connect();
 			/*
-			 * A failed migration may leave this client inside an
-			 * aborted transaction, so it is destroyed rather than
-			 * returned to the pool
+			 * After a failure this client may still hold the session
+			 * advisory lock (if the unlock failed) or an aborted
+			 * transaction (if a ROLLBACK failed), either of which would
+			 * break the next user of a pooled connection, so it is
+			 * destroyed rather than returned to the pool
 			 */
 			let destroyClient = false;
 			try {

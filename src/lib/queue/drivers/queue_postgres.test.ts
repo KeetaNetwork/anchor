@@ -1,4 +1,4 @@
-// cspell:ignore NOLOGIN autovacuum regclass reloptions lpad indexname tablename
+// cspell:ignore NOLOGIN schemaname autovacuum regclass reloptions lpad indexname tablename
 import { suite, test, expect } from 'vitest';
 import * as pg from 'pg';
 import { getTestingPostgresConfig } from '../../utils/tests/postgres.js';
@@ -374,6 +374,44 @@ suite.skipIf(postgresConfig === null)('Postgres Driver Schema', function() {
 });
 
 suite.skipIf(postgresConfig === null)('Postgres Driver Initialization', function() {
+	/**
+	 * A login role plus a pool connecting as it, both removed on dispose
+	 */
+	async function useRole(tables: { pool: pg.Pool; prefix: string; }, attributes: string): Promise<{ role: string; pool: pg.Pool; [Symbol.asyncDispose]: () => Promise<void>; }> {
+		if (postgresConfig === null) {
+			throw(new Error('internal error: Postgres configuration not available'));
+		}
+
+		const role = `${tables.prefix}_role`;
+		const password = crypto.randomUUID();
+		await tables.pool.query(`CREATE ROLE ${role} ${attributes} PASSWORD '${password}'`);
+
+		/*
+		 * pg defaults the database to the user name, which does not
+		 * exist for this role, so connect to the testing user's database
+		 */
+		const pool = new pg.Pool({ host: postgresConfig.host, port: postgresConfig.port, user: role, password: password, database: postgresConfig.user });
+
+		return({
+			role: role,
+			pool: pool,
+			[Symbol.asyncDispose]: async function() {
+				await pool.end();
+				await tables.pool.query(`DROP OWNED BY ${role}`);
+				await tables.pool.query(`DROP ROLE ${role}`);
+			}
+		});
+	}
+
+	function newDriver(pool: pg.Pool, prefix: string): KeetaAnchorQueueStorageDriverPostgres {
+		return(new KeetaAnchorQueueStorageDriverPostgres({
+			tablePrefix: prefix,
+			pool: async function() {
+				return(pool);
+			}
+		}));
+	}
+
 	test('Initializes Once The Database Accepts Connections Again', async function() {
 		await using tables = await useTables();
 
@@ -381,56 +419,72 @@ suite.skipIf(postgresConfig === null)('Postgres Driver Initialization', function
 		 * A role that cannot log in yet makes every connection fail
 		 * the way an unreachable database does, until it is allowed
 		 */
-		const role = `${tables.prefix}_role`;
-		const password = crypto.randomUUID();
-		await tables.pool.query(`CREATE ROLE ${role} NOLOGIN PASSWORD '${password}'`);
-		await using roleCleanup = {
-			[Symbol.asyncDispose]: async function() {
-				await tables.pool.query(`DROP OWNED BY ${role}`);
-				await tables.pool.query(`DROP ROLE ${role}`);
-			}
-		};
-		void roleCleanup;
-		await tables.pool.query(`GRANT USAGE, CREATE ON SCHEMA public TO ${role}`);
-
-		if (postgresConfig === null) {
-			throw(new Error('internal error: Postgres configuration not available'));
-		}
-		const rolePool = new pg.Pool({ host: postgresConfig.host, port: postgresConfig.port, user: role, password: password, database: postgresConfig.user });
-		await using rolePoolCleanup = {
-			[Symbol.asyncDispose]: async function() {
-				await rolePool.end();
-			}
-		};
-		void rolePoolCleanup;
-
-		await using queue = new KeetaAnchorQueueStorageDriverPostgres({
-			tablePrefix: tables.prefix,
-			pool: async function() {
-				return(rolePool);
-			}
-		});
-
-		const firstFailure = await queue.add({ key: 'first' }).catch(function(error: unknown) {
-			return(error);
-		});
-		expect(firstFailure).toMatchObject({ code: '28000' });
+		await using login = await useRole(tables, 'NOLOGIN');
+		await tables.pool.query(`GRANT USAGE, CREATE ON SCHEMA public TO ${login.role}`);
+		await using queue = newDriver(login.pool, tables.prefix);
 
 		/*
-		 * Each attempt reaches the database again rather than
-		 * repeating the first failure
+		 * The second call waits on the initialization the first one
+		 * started, and both see it fail
 		 */
-		const secondFailure = await queue.add({ key: 'second' }).catch(function(error: unknown) {
+		const concurrent = await Promise.allSettled([
+			queue.add({ key: 'first' }),
+			queue.add({ key: 'second' })
+		]);
+		expect(concurrent).toMatchObject([
+			{ status: 'rejected', reason: { code: '28000' }},
+			{ status: 'rejected', reason: { code: '28000' }}
+		]);
+
+		/*
+		 * A later call reaches the database again rather than
+		 * repeating the earlier failure
+		 */
+		const [firstFailure] = concurrent;
+		const laterFailure = await queue.add({ key: 'third' }).catch(function(error: unknown) {
 			return(error);
 		});
-		expect(secondFailure).toMatchObject({ code: '28000' });
-		expect(secondFailure).not.toBe(firstFailure);
+		expect(laterFailure).toMatchObject({ code: '28000' });
+		if (firstFailure?.status === 'rejected') {
+			expect(laterFailure).not.toBe(firstFailure.reason);
+		}
 
-		await tables.pool.query(`ALTER ROLE ${role} LOGIN`);
+		await tables.pool.query(`ALTER ROLE ${login.role} LOGIN`);
 
 		const id = await queue.add({ key: 'after-recovery' });
 		const entry = await queue.get(id);
 		expect(entry?.request).toEqual({ key: 'after-recovery' });
 		expect(await queue.query({ status: 'pending' })).toHaveLength(1);
+	});
+
+	test('Discards The Connection And Initializes Again After A Failed Migration', async function() {
+		await using tables = await useTables();
+
+		/*
+		 * The role connects, but its only schema is one it cannot
+		 * create tables in yet, so the migration fails part way
+		 */
+		await using login = await useRole(tables, 'LOGIN');
+		const schema = `${tables.prefix}_schema`;
+		await tables.pool.query(`CREATE SCHEMA ${schema}`);
+		await using schemaCleanup = {
+			[Symbol.asyncDispose]: async function() {
+				await tables.pool.query(`DROP SCHEMA ${schema} CASCADE`);
+			}
+		};
+		void schemaCleanup;
+		await tables.pool.query(`ALTER ROLE ${login.role} SET search_path = ${schema}`);
+		await using queue = newDriver(login.pool, tables.prefix);
+
+		await expect(queue.add({ key: 'first' })).rejects.toThrow();
+		expect(login.pool.totalCount).toBe(0);
+
+		await tables.pool.query(`GRANT USAGE, CREATE ON SCHEMA ${schema} TO ${login.role}`);
+
+		const id = await queue.add({ key: 'after-recovery' });
+		const entry = await queue.get(id);
+		expect(entry?.request).toEqual({ key: 'after-recovery' });
+		const created = await tables.pool.query<{ count: string }>('SELECT count(*) AS count FROM pg_tables WHERE schemaname = $1', [schema]);
+		expect(created.rows[0]?.count).toBe('3');
 	});
 });
