@@ -52,6 +52,36 @@ async function useTables(prefix = randomTablePrefix()): Promise<{ pool: pg.Pool;
 }
 
 /**
+ * A role with the given attributes plus a pool connecting as it, both
+ * removed on dispose
+ */
+async function useRole(tables: { pool: pg.Pool; prefix: string; }, attributes: string): Promise<{ role: string; pool: pg.Pool; [Symbol.asyncDispose]: () => Promise<void>; }> {
+	if (postgresConfig === null) {
+		throw(new Error('internal error: Postgres configuration not available'));
+	}
+
+	const role = `${tables.prefix}_role`;
+	const password = crypto.randomUUID();
+	await tables.pool.query(`CREATE ROLE ${role} ${attributes} PASSWORD '${password}'`);
+
+	/*
+	 * pg defaults the database to the user name, which does not
+	 * exist for this role, so connect to the testing user's database
+	 */
+	const pool = new pg.Pool({ host: postgresConfig.host, port: postgresConfig.port, user: role, password: password, database: postgresConfig.user });
+
+	return({
+		role: role,
+		pool: pool,
+		[Symbol.asyncDispose]: async function() {
+			await pool.end();
+			await tables.pool.query(`DROP OWNED BY ${role}`);
+			await tables.pool.query(`DROP ROLE ${role}`);
+		}
+	});
+}
+
+/**
  * Create a driver on the given tables and run its initialization
  */
 async function initializeDriver(pool: pg.Pool, prefix: string, options?: Partial<ConstructorParameters<typeof KeetaAnchorQueueStorageDriverPostgres>[0]>): Promise<KeetaAnchorQueueStorageDriverPostgres> {
@@ -171,31 +201,11 @@ suite.skipIf(postgresConfig === null)('Postgres Driver Vacuum Policy', function(
 		await using owner = await initializeDriver(tables.pool, tables.prefix, { vacuumPolicy: false });
 		void owner;
 
-		const role = `${tables.prefix}_role`;
-		const password = crypto.randomUUID();
-		await tables.pool.query(`CREATE ROLE ${role} LOGIN PASSWORD '${password}'`);
-		await using roleCleanup = {
-			[Symbol.asyncDispose]: async function() {
-				await tables.pool.query(`DROP OWNED BY ${role}`);
-				await tables.pool.query(`DROP ROLE ${role}`);
-			}
-		};
-		void roleCleanup;
-		await tables.pool.query(`GRANT USAGE, CREATE ON SCHEMA public TO ${role}`);
-		await tables.pool.query(`GRANT ALL ON ${tables.prefix}_entries, ${tables.prefix}_idempotent_keys, ${tables.prefix}_schema_version TO ${role}`);
+		await using login = await useRole(tables, 'LOGIN');
+		await tables.pool.query(`GRANT USAGE, CREATE ON SCHEMA public TO ${login.role}`);
+		await tables.pool.query(`GRANT ALL ON ${tables.prefix}_entries, ${tables.prefix}_idempotent_keys, ${tables.prefix}_schema_version TO ${login.role}`);
 
-		if (postgresConfig === null) {
-			throw(new Error('internal error: Postgres configuration not available'));
-		}
-		const rolePool = new pg.Pool({ host: postgresConfig.host, port: postgresConfig.port, user: role, password: password, database: postgresConfig.user });
-		await using rolePoolCleanup = {
-			[Symbol.asyncDispose]: async function() {
-				await rolePool.end();
-			}
-		};
-		void rolePoolCleanup;
-
-		await using notOwner = await initializeDriver(rolePool, tables.prefix);
+		await using notOwner = await initializeDriver(login.pool, tables.prefix);
 		await notOwner.add({ key: 'still-works' });
 
 		expect(await notOwner.query({ status: 'pending' })).toHaveLength(1);
@@ -374,35 +384,6 @@ suite.skipIf(postgresConfig === null)('Postgres Driver Schema', function() {
 });
 
 suite.skipIf(postgresConfig === null)('Postgres Driver Initialization', function() {
-	/**
-	 * A login role plus a pool connecting as it, both removed on dispose
-	 */
-	async function useRole(tables: { pool: pg.Pool; prefix: string; }, attributes: string): Promise<{ role: string; pool: pg.Pool; [Symbol.asyncDispose]: () => Promise<void>; }> {
-		if (postgresConfig === null) {
-			throw(new Error('internal error: Postgres configuration not available'));
-		}
-
-		const role = `${tables.prefix}_role`;
-		const password = crypto.randomUUID();
-		await tables.pool.query(`CREATE ROLE ${role} ${attributes} PASSWORD '${password}'`);
-
-		/*
-		 * pg defaults the database to the user name, which does not
-		 * exist for this role, so connect to the testing user's database
-		 */
-		const pool = new pg.Pool({ host: postgresConfig.host, port: postgresConfig.port, user: role, password: password, database: postgresConfig.user });
-
-		return({
-			role: role,
-			pool: pool,
-			[Symbol.asyncDispose]: async function() {
-				await pool.end();
-				await tables.pool.query(`DROP OWNED BY ${role}`);
-				await tables.pool.query(`DROP ROLE ${role}`);
-			}
-		});
-	}
-
 	function newDriver(pool: pg.Pool, prefix: string): KeetaAnchorQueueStorageDriverPostgres {
 		return(new KeetaAnchorQueueStorageDriverPostgres({
 			tablePrefix: prefix,
@@ -427,27 +408,23 @@ suite.skipIf(postgresConfig === null)('Postgres Driver Initialization', function
 		 * The second call waits on the initialization the first one
 		 * started, and both see it fail
 		 */
-		const concurrent = await Promise.allSettled([
-			queue.add({ key: 'first' }),
-			queue.add({ key: 'second' })
+		const captureFailure = function(error: unknown): unknown {
+			return(error);
+		};
+		const [firstFailure, waiterFailure] = await Promise.all([
+			queue.add({ key: 'first' }).catch(captureFailure),
+			queue.add({ key: 'second' }).catch(captureFailure)
 		]);
-		expect(concurrent).toMatchObject([
-			{ status: 'rejected', reason: { code: '28000' }},
-			{ status: 'rejected', reason: { code: '28000' }}
-		]);
+		expect(firstFailure).toMatchObject({ code: '28000' });
+		expect(waiterFailure).toMatchObject({ code: '28000' });
 
 		/*
 		 * A later call reaches the database again rather than
 		 * repeating the earlier failure
 		 */
-		const [firstFailure] = concurrent;
-		const laterFailure = await queue.add({ key: 'third' }).catch(function(error: unknown) {
-			return(error);
-		});
+		const laterFailure = await queue.add({ key: 'third' }).catch(captureFailure);
 		expect(laterFailure).toMatchObject({ code: '28000' });
-		if (firstFailure?.status === 'rejected') {
-			expect(laterFailure).not.toBe(firstFailure.reason);
-		}
+		expect(laterFailure).not.toBe(firstFailure);
 
 		await tables.pool.query(`ALTER ROLE ${login.role} LOGIN`);
 
