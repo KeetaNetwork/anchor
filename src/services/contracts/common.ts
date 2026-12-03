@@ -65,15 +65,16 @@ export interface KeetaContractsAnchorCallOutcome {
 	/** State accounts written, with their new versions */
 	writes: { owner: string; id: Hex; version: Decimal; }[];
 	/**
-	 * Set when the contract refused the call. It landed anyway, and paid its
+	 * Set when the contract refused the call. It ran anyway, and paid its
 	 * fee and gas (all of its gas limit), but changed nothing; the funds its
-	 * block sent the contract went back.
+	 * block sent the contract were paid back, through the caller's holding
+	 * account.
 	 */
 	failure?: { kind: string; message: string; };
 }
 
 export interface KeetaContractsAnchorSubmitResult {
-	/** Hashes of the published staple's blocks, in order */
+	/** Hashes of the blocks of the staple that ran the calls (the sequencer's orderings), in order */
 	blocks: Hex[];
 	/** The submitted blocks' calls, in the order they ran */
 	calls: KeetaContractsAnchorCallOutcome[];

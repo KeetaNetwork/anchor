@@ -20,10 +20,11 @@ contractTest('the sequencer orders calls, and representatives run them and publi
 	const first = await provider.call({ instruction: counter });
 	expect(first.writes).toEqual([{ owner: contract, id: stateId('counter').toString('hex'), version: 1n }]);
 	expect(first.gasUsed).toBeGreaterThan(0n);
-	// The staple: alice's block, then the sequencer's ordering on the contract's chain.
-	expect(first.blocks).toHaveLength(2);
-	expect(first.blocks[0]).toBe(first.block);
-	expect((await world.client.client.getHeadBlock(contract))?.hash.toString().toLowerCase()).toBe(first.blocks[1]);
+	// Alice's block became final first, on her own chain; then the sequencer ran it with its ordering on the
+	// contract's chain, a staple of its own.
+	expect(await world.client.client.getBlock(first.block)).not.toBeNull();
+	expect(first.blocks).toHaveLength(1);
+	expect((await world.client.client.getHeadBlock(contract))?.hash.toString().toLowerCase()).toBe(first.blocks[0]);
 
 	// A simulation runs the call against the published state, and keeps nothing.
 	const estimate = await contracts.simulate({ instruction: counter });
@@ -66,8 +67,8 @@ contractTest('concurrent callers share one staple, in the order they arrived', a
 	for (const result of results) {
 		expect(result.blocks).toEqual(staple);
 	}
-	// Three callers' blocks and one ordering.
-	expect(staple).toHaveLength(4);
+	// One ordering, running the three callers' calls.
+	expect(staple).toHaveLength(1);
 	expect(results.map((result) => result.writes[0]?.version).sort()).toEqual([1n, 2n, 3n]);
 	expect((await contracts.getState(contract, stateId('counter'))).data?.readBigUInt64LE()).toBe(3n);
 }, 120_000);
@@ -87,8 +88,8 @@ contractTest('a staple runs the calls of one contract, so the sequencer batches 
 		carolProvider.call({ instruction: instruction(second, [{ name: 'counter', writable: true }], probe.increment(0)) })
 	]);
 	expect(toFirst.blocks).not.toEqual(toSecond.blocks);
-	expect(toFirst.blocks).toHaveLength(2);
-	expect(toSecond.blocks).toHaveLength(2);
+	expect(toFirst.blocks).toHaveLength(1);
+	expect(toSecond.blocks).toHaveLength(1);
 
 	// A submission calling two contracts, or carrying a block that calls none, is refused before anything is voted on.
 	const dave = newAccount();
@@ -128,7 +129,7 @@ contractTest('a call its contract refuses lands as a failed call, without holdin
 	expect(Errors.CallFailed.isInstance(replayed) && replayed.kind === 'invalidBlock' && replayed.message.includes('already published')).toBe(true);
 }, 120_000);
 
-contractTest('calls carry their funds, and contracts pay out on their own authority', async () => {
+contractTest('calls carry their funds, and contracts pay out on their own authority, delivered by the sequencer', async () => {
 	await using world = await setup();
 	const [alice, bob, carol] = [newAccount(), newAccount(), newAccount()];
 	await world.give(alice, 1_000n);
@@ -142,11 +143,12 @@ contractTest('calls carry their funds, and contracts pay out on their own author
 	expect(await world.balance(contract)).toBe(400n);
 	expect(await world.balance(alice)).toBe(600n);
 
-	// Only the arbiter can release it.
+	// Only the arbiter can release it. The contract pays bob into his holding account, and the sequencer delivers it.
 	const approve = instruction(contract, [{ name: 'escrow', writable: true }], escrow.approve('thanks'));
 	await expect((await world.as(bob)).provider.call({ instruction: approve })).rejects.toThrow(/only the arbiter/u);
 	await (await world.as(carol)).provider.call({ instruction: approve });
 	expect(await world.balance(contract)).toBe(0n);
+	expect(await world.balance(KeetaNet.lib.Contract.holdingAddress(KeetaNet.lib.Account.fromPublicKeyString(contract), bob, baseToken))).toBe(0n);
 	expect(await world.balance(bob)).toBe(400n);
 }, 120_000);
 
@@ -162,7 +164,7 @@ contractTest('contracts call each other atomically when they share a sequencer',
 	const result = await provider.call({ instruction: call });
 	expect(result.writes).toEqual([{ owner: inner, id: stateId('counter').toString('hex'), version: 1n }]);
 	// Both contract chains are in the staple: the inner one with an empty ordering.
-	expect(result.blocks).toHaveLength(3);
+	expect(result.blocks).toHaveLength(2);
 	expect((await contracts.getState(inner, stateId('counter'))).data?.readBigUInt64LE()).toBe(1n);
 }, 120_000);
 
@@ -193,7 +195,8 @@ contractTest('every call pays the sequencer\'s fee, so none is free', async () =
 	expect(await world.balance(world.sequencer) - sequencerBefore).toBe(51_000n);
 	expect(aliceBefore - await world.balance(alice)).toBe(51_000n);
 
-	// A call its contract refuses still pays: it lands, failed, and changes nothing.
+	// A call its contract refuses still pays: the fee lands with the call's block, and the call runs, failed,
+	// changing nothing.
 	const failingBefore = await world.balance(world.sequencer);
 	await expect(provider.call({ instruction: instruction(contract, [], probe.fail('nope')), gasLimit: 50_000n })).rejects.toSatisfy((error: unknown) => Errors.CallFailed.isInstance(error) && error.kind === 'reverted');
 	expect(await world.balance(world.sequencer) - failingBefore).toBe(51_000n);
@@ -214,7 +217,8 @@ contractTest('the sequencer never dates an ordering before the one it follows, s
 	const { contract } = await contracts.deploy({ code: program('keeta_probe'), sequencer: provider });
 
 	// An ordering of another caller's call dated a minute ahead, as a sequencer whose clock ran fast would sign. (A
-	// staple of an empty ordering alone is refused: an ordering pins a chain only for calls in its staple.)
+	// staple of an empty ordering alone is refused: an ordering pins a chain only for calls in its staple.) The
+	// call is final first.
 	const ahead = new Date(Date.now() + 60_000);
 	const account = KeetaNet.lib.Account.fromPublicKeyString(contract);
 	const earlier = newAccount();
@@ -225,17 +229,18 @@ contractTest('the sequencer never dates an ordering before the one it follows, s
 		network: world.client.network,
 		operations: [{ type: KeetaNet.lib.Block.OperationType.CONTRACT_CALL, contract: account, accounts: [{ owner: account, id: stateId('counter'), writable: true }], data: probe.increment(0), gasLimit: 1_400_000n }]
 	}).seal();
-	await world.client.client.transmit([callerBlock, await new KeetaNet.lib.Block.Builder({
+	await world.client.client.transmit([callerBlock]);
+	await world.client.client.transmit([await new KeetaNet.lib.Block.Builder({
 		account,
 		signer: world.sequencer,
 		previous: (await world.client.client.getHeadBlock(account))?.hash ?? KeetaNet.lib.Block.NO_PREVIOUS,
 		network: world.client.network,
 		date: ahead,
-		operations: [{ type: KeetaNet.lib.Block.OperationType.CONTRACT_ORDER, calls: [{ block: callerBlock.hash, operationIndex: 0 }] }]
+		operations: [{ type: KeetaNet.lib.Block.OperationType.CONTRACT_ORDER, calls: [{ block: callerBlock.hash, operationIndex: 0 }], revision: 0n }]
 	}).seal()]);
 
 	// The next ordering is dated no earlier, though this clock is behind it.
 	const result = await provider.call({ instruction: instruction(contract, [{ name: 'counter', writable: true }], probe.increment(0)) });
-	const ordering = await world.client.client.getBlock(new KeetaNet.lib.Block.Hash(result.blocks[1] ?? ''));
+	const ordering = await world.client.client.getBlock(new KeetaNet.lib.Block.Hash(result.blocks[0] ?? ''));
 	expect(ordering?.date.valueOf()).toBeGreaterThanOrEqual(ahead.valueOf());
 }, 120_000);
