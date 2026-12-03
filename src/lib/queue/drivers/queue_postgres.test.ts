@@ -476,7 +476,7 @@ suite.skipIf(postgresConfig === null)('Postgres Driver Initialization', function
 		await tables.pool.query(`ALTER ROLE ${login.role} SET search_path = ${schema}`);
 		await using queue = newDriver(login.pool, tables.prefix);
 
-		await expect(queue.add({ key: 'first' })).rejects.toThrow();
+		await expect(queue.add({ key: 'first' })).rejects.toMatchObject({ code: '3F000' });
 		expect(login.pool.totalCount).toBe(0);
 
 		await tables.pool.query(`GRANT USAGE, CREATE ON SCHEMA ${schema} TO ${login.role}`);
