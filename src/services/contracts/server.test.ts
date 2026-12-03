@@ -1,4 +1,4 @@
-import { expect } from 'vitest';
+import { expect, vi } from 'vitest';
 import { Errors, stateId } from './common.js';
 import { Buffer } from '../../lib/utils/buffer.js';
 import { KeetaNet } from '../../client/index.js';
@@ -152,7 +152,7 @@ contractTest('calls carry their funds, and contracts pay out on their own author
 	expect(await world.balance(bob)).toBe(400n);
 }, 120_000);
 
-contractTest('a call\'s funds wait in its escrow until the sequencer claims them, and come back to the caller if it never does', async () => {
+contractTest('a call\'s funds wait in its escrow until the staple that runs it takes them, and come back to the caller if it never runs', async () => {
 	await using world = await setup();
 	const alice = newAccount();
 	await world.give(alice, 1_000n);
@@ -161,28 +161,43 @@ contractTest('a call\'s funds wait in its escrow until the sequencer claims them
 	const baseToken = world.client.baseToken;
 	const open = instruction(contract, [{ name: 'escrow', writable: true }], escrow.open(newAccount(), newAccount(), BigInt(Date.now() + 3_600_000)));
 
-	// A call with too little time left is refused before anything is voted on: its caller could get a refund voted
-	// on as early as the network's tolerance for block dates before it expires, and the sequencer allows itself a
-	// minute on top to claim it first.
+	// A call with too little time left is refused before anything is voted on: representatives give no vote on running
+	// it once it has expired by their clocks, which may be the network's tolerance for block dates ahead, and the
+	// sequencer allows itself a minute on top to run it.
 	const least = KeetaNet.lib.Block.DATE_TOLERANCE_MS + 60_000;
 	const hurried = await contracts.callBlock({ instruction: open, funds: [{ token: baseToken, amount: 100n }], validUntil: new Date(Date.now() + least - 10_000) });
 	const refused = await provider.submit([hurried]).catch((error: unknown) => error);
 	expect(Errors.CallFailed.isInstance(refused) && refused.kind === 'invalidBlock' && refused.message.includes(`at least ${least / 1000} seconds`)).toBe(true);
 
 	// Alice publishes a call herself and never gives it to the sequencer: its 100 wait in its escrow account.
-	const unclaimed = await contracts.callBlock({ instruction: open, funds: [{ token: baseToken, amount: 100n }], validUntil: new Date(Date.now() + 2_000) });
-	await world.client.client.transmit([unclaimed]);
-	contracts.published(unclaimed);
-	const escrowAccount = KeetaNet.lib.Contract.escrowAddress(alice, unclaimed.previous, 1);
+	const validUntil = new Date(Date.now() + 2_000);
+	const unrun = await contracts.callBlock({ instruction: open, funds: [{ token: baseToken, amount: 100n }], validUntil });
+	await world.client.client.transmit([unrun]);
+	contracts.published(unrun);
+	const escrowAccount = KeetaNet.lib.Contract.escrowAddress(alice, unrun.previous, 1);
 	expect(await world.balance(escrowAccount)).toBe(100n);
 	expect(await world.balance(alice)).toBe(900n);
 
-	// Not before it expires; then she takes them back herself, with no sequencer.
-	await expect(contracts.refund(unclaimed, 1)).rejects.toThrow();
-	await new Promise((resolve) => setTimeout(resolve, 2_500));
-	await contracts.refund(unclaimed, 1);
+	// Not until a little after it expires (so a refund never competes with a run the sequencer is still getting votes
+	// for); then she takes them back herself, with no sequencer.
+	await expect(contracts.refund(unrun, 1)).rejects.toThrow();
+	vi.useFakeTimers({ toFake: ['Date'] });
+	try {
+		vi.setSystemTime(validUntil.valueOf() + KeetaNet.lib.Contract.refundDelayMs - 60_000);
+		await expect(contracts.refund(unrun, 1)).rejects.toThrow();
+		vi.setSystemTime(validUntil.valueOf() + KeetaNet.lib.Contract.refundDelayMs + 60_000);
+		await contracts.refund(unrun, 1);
+	} finally {
+		vi.useRealTimers();
+	}
 	expect(await world.balance(escrowAccount)).toBe(0n);
 	expect(await world.balance(alice)).toBe(1_000n);
+
+	// A call the sequencer runs takes its funds in the same staple, so the contract holds them at once.
+	const ran = await provider.call({ instruction: open, funds: [{ token: baseToken, amount: 100n }] });
+	expect(ran.blocks).toHaveLength(2);
+	expect(await world.balance(contract)).toBe(100n);
+	expect(await world.balance(alice)).toBe(900n);
 }, 120_000);
 
 contractTest('contracts call each other atomically when they share a sequencer', async () => {
