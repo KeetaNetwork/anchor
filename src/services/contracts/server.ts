@@ -8,7 +8,9 @@
  *
  * 1. Publishes the blocks, a staple of their own on the callers' chains:
  *    the calls become final, and nothing runs. A caller that forked its
- *    chain only holds its own.
+ *    chain only holds its own. Then it claims each call's funds from the
+ *    call's escrow account, which it must do before the call expires;
+ *    after that, the caller can take them back itself.
  * 2. Runs the calls: it gathers the submissions calling one contract that
  *    became final within a short window, and publishes a staple of its
  *    own blocks only, that contract's `CONTRACT_ORDER` (listing the calls
@@ -39,6 +41,7 @@ import type { KeetaContractsAnchorCallOutcome, KeetaContractsAnchorSubmitResult 
 import { Errors, feeFor } from './common.js';
 import { assertKeetaContractsAnchorSubmitRequestJSON } from './common.server.generated.js';
 import { Buffer } from '../../lib/utils/buffer.js';
+import type { BlockJSONOperations } from '@keetanetwork/keetanet-client/lib/block/operations.js';
 
 type ContractsServiceMetadata = NonNullable<ServiceMetadata['services']['contracts']>[string];
 type KeetaNetAccount = InstanceType<typeof KeetaNet.lib.Account>;
@@ -81,6 +84,13 @@ const DEFAULT_CATCH_UP_MS = 3_000;
  * nodes (the node's `Vote.allowedSlop`), in milliseconds.
  */
 const VOTE_EXPIRY_SLOP_MS = 60_000;
+
+/**
+ * How long before a call expires the sequencer must have it, in
+ * milliseconds: it claims a call's funds as soon as the call is final, well
+ * before its caller can take them back, so the two never race.
+ */
+const MIN_VALID_FOR_MS = 60_000;
 
 /** How often to ask representatives that are behind again, in milliseconds. */
 const RETRY_INTERVAL_MS = 100;
@@ -344,6 +354,9 @@ export class KeetaNetContractsAnchorHTTPServer extends KeetaAnchorMetadataServer
 				}
 
 				const contract = operation.contract.publicKeyString.get();
+				if (operation.validUntil.valueOf() < Date.now() + MIN_VALID_FOR_MS) {
+					throw(new Errors.CallFailed({ kind: 'invalidBlock' }, `The call at ${operationIndex} may run until ${operation.validUntil.toISOString()}: the sequencer takes calls with at least ${MIN_VALID_FOR_MS / 1000} seconds to run`));
+				}
 				calls.push({ block, operationIndex, contract });
 				contracts.add(contract);
 				for (const account of operation.accounts) {
@@ -503,10 +516,42 @@ export class KeetaNetContractsAnchorHTTPServer extends KeetaAnchorMetadataServer
 		} catch (error) {
 			// The staple may have landed even though the reply was lost.
 			const [first] = submission.blocks;
-			if (first !== undefined && await this.#client.client.getBlock(first.hash).catch(() => null) !== null) {
-				return;
+			if (first === undefined || await this.#client.client.getBlock(first.hash).catch(() => null) === null) {
+				throw(Errors.CallFailed.isInstance(error) ? error : new Errors.CallFailed({ kind: 'refused' }, `Representatives refused the call's block: ${errorMessage(error)}`));
 			}
-			throw(Errors.CallFailed.isInstance(error) ? error : new Errors.CallFailed({ kind: 'refused' }, `Representatives refused the call's block: ${errorMessage(error)}`));
+		}
+		for (const call of submission.calls) {
+			await this.#claim(call);
+		}
+	}
+
+	/**
+	 * Claim a final call's funds for its contract: the one block of the
+	 * call's escrow account, in a staple of its own. A call with no funds
+	 * needs none.
+	 */
+	async #claim(call: Call): Promise<void> {
+		const { block, operationIndex } = call;
+		const escrow = KeetaNet.lib.Contract.escrowAddress(block.account, block.previous, operationIndex);
+		const memo = KeetaNet.lib.Contract.escrowMemo(block.hash, operationIndex);
+		const contract = KeetaNet.lib.Account.fromPublicKeyString(call.contract);
+		const operations = block.operations.flatMap((operation): BlockJSONOperations[] => (operation.type === OperationType.SEND && operation.to.comparePublicKey(escrow) ? [{ type: OperationType.SEND, to: contract, token: operation.token, amount: operation.amount, external: memo }] : []));
+		if (operations.length === 0 || await this.#client.client.getHeadBlock(escrow) !== null) {
+			return;
+		}
+		const claim = await new KeetaNet.lib.Block.Builder({
+			account: escrow,
+			signer: this.sequencer.assertAccount(),
+			previous: KeetaNet.lib.Block.NO_PREVIOUS,
+			network: this.#client.network,
+			operations
+		}).seal();
+		try {
+			await this.#vote([claim], { payFees: true });
+		} catch (error) {
+			if (await this.#client.client.getHeadBlock(escrow).catch(() => null) === null) {
+				throw(Errors.CallFailed.isInstance(error) ? error : new Errors.CallFailed({ kind: 'refused' }, `Representatives refused the claim of the call's funds: ${errorMessage(error)}`));
+			}
 		}
 	}
 

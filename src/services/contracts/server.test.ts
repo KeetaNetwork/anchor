@@ -93,7 +93,7 @@ contractTest('a staple runs the calls of one contract, so the sequencer batches 
 
 	// A submission calling two contracts, or carrying a block that calls none, is refused before anything is voted on.
 	const dave = newAccount();
-	const call = (contract: string): BlockJSONOperations => ({ type: KeetaNet.lib.Block.OperationType.CONTRACT_CALL, contract: KeetaNet.lib.Account.fromPublicKeyString(contract), accounts: [], data: probe.increment(0), gasLimit: 1_400_000n });
+	const call = (contract: string): BlockJSONOperations => ({ type: KeetaNet.lib.Block.OperationType.CONTRACT_CALL, contract: KeetaNet.lib.Account.fromPublicKeyString(contract), accounts: [], data: probe.increment(0), gasLimit: 1_400_000n, validUntil: new Date(Date.now() + 600_000) });
 	const signed = async (operations: BlockJSONOperations[], previous: string | InstanceType<typeof KeetaNet.lib.Block.Hash> = KeetaNet.lib.Block.NO_PREVIOUS) => await new KeetaNet.lib.Block.Builder({ account: dave, signer: dave, previous, network: world.client.network, operations }).seal();
 	const both = await bobProvider.submit([await signed([call(first), call(second)])]).catch((error: unknown) => error);
 	expect(Errors.CallFailed.isInstance(both) && both.kind === 'invalidBlock' && both.message.includes('call one contract')).toBe(true);
@@ -150,6 +150,36 @@ contractTest('calls carry their funds, and contracts pay out on their own author
 	expect(await world.balance(contract)).toBe(0n);
 	expect(await world.balance(KeetaNet.lib.Contract.holdingAddress(KeetaNet.lib.Account.fromPublicKeyString(contract), bob, baseToken))).toBe(0n);
 	expect(await world.balance(bob)).toBe(400n);
+}, 120_000);
+
+contractTest('a call\'s funds wait in its escrow until the sequencer claims them, and come back to the caller if it never does', async () => {
+	await using world = await setup();
+	const alice = newAccount();
+	await world.give(alice, 1_000n);
+	const { contracts, provider } = await world.as(alice);
+	const { contract } = await contracts.deploy({ code: program('keeta_escrow'), sequencer: provider });
+	const baseToken = world.client.baseToken;
+	const open = instruction(contract, [{ name: 'escrow', writable: true }], escrow.open(newAccount(), newAccount(), BigInt(Date.now() + 3_600_000)));
+
+	// A call that would expire before the sequencer could claim its funds is refused before anything is voted on.
+	const hurried = await contracts.callBlock({ instruction: open, funds: [{ token: baseToken, amount: 100n }], validUntil: new Date(Date.now() + 10_000) });
+	const refused = await provider.submit([hurried]).catch((error: unknown) => error);
+	expect(Errors.CallFailed.isInstance(refused) && refused.kind === 'invalidBlock' && refused.message.includes('at least 60 seconds')).toBe(true);
+
+	// Alice publishes a call herself and never gives it to the sequencer: its 100 wait in its escrow account.
+	const unclaimed = await contracts.callBlock({ instruction: open, funds: [{ token: baseToken, amount: 100n }], validUntil: new Date(Date.now() + 2_000) });
+	await world.client.client.transmit([unclaimed]);
+	contracts.published(unclaimed);
+	const escrowAccount = KeetaNet.lib.Contract.escrowAddress(alice, unclaimed.previous, 1);
+	expect(await world.balance(escrowAccount)).toBe(100n);
+	expect(await world.balance(alice)).toBe(900n);
+
+	// Not before it expires; then she takes them back herself, with no sequencer.
+	await expect(contracts.refund(unclaimed, 1)).rejects.toThrow();
+	await new Promise((resolve) => setTimeout(resolve, 2_500));
+	await contracts.refund(unclaimed, 1);
+	expect(await world.balance(escrowAccount)).toBe(0n);
+	expect(await world.balance(alice)).toBe(1_000n);
 }, 120_000);
 
 contractTest('contracts call each other atomically when they share a sequencer', async () => {
@@ -227,7 +257,7 @@ contractTest('the sequencer never dates an ordering before the one it follows, s
 		signer: earlier,
 		previous: KeetaNet.lib.Block.NO_PREVIOUS,
 		network: world.client.network,
-		operations: [{ type: KeetaNet.lib.Block.OperationType.CONTRACT_CALL, contract: account, accounts: [{ owner: account, id: stateId('counter'), writable: true }], data: probe.increment(0), gasLimit: 1_400_000n }]
+		operations: [{ type: KeetaNet.lib.Block.OperationType.CONTRACT_CALL, contract: account, accounts: [{ owner: account, id: stateId('counter'), writable: true }], data: probe.increment(0), gasLimit: 1_400_000n, validUntil: new Date(Date.now() + 600_000) }]
 	}).seal();
 	await world.client.client.transmit([callerBlock]);
 	await world.client.client.transmit([await new KeetaNet.lib.Block.Builder({

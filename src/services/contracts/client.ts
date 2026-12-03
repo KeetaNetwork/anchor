@@ -29,6 +29,9 @@ const OperationType = KeetaNetLib.Block.OperationType;
 /** Gas a call may use unless told otherwise. */
 export const DEFAULT_GAS_LIMIT = 1_400_000n;
 
+/** How long a call may wait to run, by default, in milliseconds: after that its caller can take its funds back */
+export const DEFAULT_VALID_FOR_MS: number = 10 * 60_000;
+
 export type KeetaContractsAnchorClientConfig = {
 	id?: string;
 	logger?: Logger | undefined;
@@ -45,9 +48,15 @@ export interface KeetaContractsAnchorFund {
 
 export interface KeetaContractsAnchorCallInput {
 	instruction: ContractInstruction;
-	/** The call's funds: the contract sees them as sent with the call */
+	/** The call's funds: the contract sees them as sent with the call. They wait in the call's escrow account until the sequencer claims them. */
 	funds?: KeetaContractsAnchorFund[];
 	gasLimit?: bigint;
+	/**
+	 * The latest time the call may run (ten minutes from now by default):
+	 * if the sequencer has not claimed its funds by then, the caller can
+	 * take them back with `refund`, with no sequencer needed
+	 */
+	validUntil?: Date;
 	/** The sequencer's fee for ordering the call, sent to it in the same block (`KeetaContractsAnchorProvider.call` adds it) */
 	fee?: { sequencer: KeetaNetAccount | string; token: KeetaNetAccount | string; amount: bigint; };
 }
@@ -217,13 +226,15 @@ export class KeetaContractsAnchorClient {
 		return(this.#head ?? (await this.client.client.getHeadBlock(this.account))?.hash ?? KeetaNetLib.Block.NO_PREVIOUS);
 	}
 
-	async #sign(operations: BlockJSONOperations[]): Promise<KeetaNetBlock> {
+	async #sign(operations: BlockJSONOperations[] | ((previous: InstanceType<typeof KeetaNetLib.Block>['hash']) => BlockJSONOperations[])): Promise<KeetaNetBlock> {
+		const previous = await this.#previous();
+		const previousHash = previous === KeetaNetLib.Block.NO_PREVIOUS ? KeetaNetLib.Block.Hash.getAccountOpeningHash(this.account) : previous;
 		return(await new KeetaNetLib.Block.Builder({
 			account: this.account,
 			signer: this.account.assertAccount(),
-			previous: await this.#previous(),
+			previous,
 			network: this.client.network,
-			operations
+			operations: typeof operations === 'function' ? operations(previousHash) : operations
 		}).seal());
 	}
 
@@ -241,11 +252,14 @@ export class KeetaContractsAnchorClient {
 			token: toAccount(fee.token).assertKeyType(KeetaNetLib.Account.AccountKeyAlgorithm.TOKEN),
 			amount: fee.amount
 		}];
-		return(await this.#sign([
+		const funds = input.funds ?? [];
+		/* The call comes after the fee and the funds, so its escrow account is named by that index */
+		const callIndex = feeOperations.length + funds.length;
+		return(await this.#sign((previous) => [
 			...feeOperations,
-			...(input.funds ?? []).map((fund): BlockJSONOperations => ({
+			...funds.map((fund): BlockJSONOperations => ({
 				type: OperationType.SEND,
-				to: contract,
+				to: KeetaNetLib.Contract.escrowAddress(this.account, previous, callIndex),
 				token: toAccount(fund.token).assertKeyType(KeetaNetLib.Account.AccountKeyAlgorithm.TOKEN),
 				amount: fund.amount
 			})),
@@ -254,9 +268,39 @@ export class KeetaContractsAnchorClient {
 				contract,
 				accounts: instruction.accounts.map((account) => ({ owner: toAccount(account.owner), id: Buffer.from(account.id, 'hex'), writable: account.writable })),
 				data: Buffer.from(instruction.data, 'base64'),
-				gasLimit: input.gasLimit ?? DEFAULT_GAS_LIMIT
+				gasLimit: input.gasLimit ?? DEFAULT_GAS_LIMIT,
+				validUntil: input.validUntil ?? new Date(Date.now() + DEFAULT_VALID_FOR_MS)
 			}
 		]));
+	}
+
+	/**
+	 * Take back the funds of a call that expired before its sequencer
+	 * claimed them: a block on the call's escrow account, signed by this
+	 * account (which signed the call), sending them back. No sequencer is
+	 * needed. Refused while the call may still run, or once its funds were
+	 * claimed.
+	 */
+	async refund(callBlock: KeetaNetBlock, operationIndex: number): Promise<void> {
+		const escrow = KeetaNetLib.Contract.escrowAddress(callBlock.account, callBlock.previous, operationIndex);
+		const operations = callBlock.operations.flatMap((operation): BlockJSONOperations[] => operation.type === OperationType.SEND && operation.to.comparePublicKey(escrow) ? [{
+			type: OperationType.SEND,
+			to: callBlock.account,
+			token: operation.token,
+			amount: operation.amount,
+			external: KeetaNetLib.Contract.escrowMemo(callBlock.hash, operationIndex)
+		}] : []);
+		if (operations.length === 0) {
+			throw(new Error('The call carries no funds'));
+		}
+		const refund = await new KeetaNetLib.Block.Builder({
+			account: escrow,
+			signer: this.account.assertAccount(),
+			previous: KeetaNetLib.Block.NO_PREVIOUS,
+			network: this.client.network,
+			operations
+		}).seal();
+		await this.client.client.transmit([refund]);
 	}
 
 	/**
