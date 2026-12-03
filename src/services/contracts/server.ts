@@ -8,19 +8,20 @@
  *
  * 1. Publishes the blocks, a staple of their own on the callers' chains:
  *    the calls become final, and nothing runs. A caller that forked its
- *    chain only holds its own. Then it claims each call's funds from the
- *    call's escrow account, which it must do before the call expires;
- *    after that, the caller can take them back itself. It takes only calls
- *    that may run long enough for the claim always to come first.
- * 2. Runs the calls: it gathers the submissions calling one contract that
- *    became final within a short window, and publishes a staple of its
- *    own blocks only, that contract's `CONTRACT_ORDER` (listing the calls
- *    in the order they run, and the contract revision they run with) and
- *    an empty one pinning every contract whose state the calls list. No
- *    one else can build a competing staple from them, and nothing outside
- *    them changes what the calls do, so no caller can hold a contract. A
- *    call its contract refuses still runs, as a failed call that pays its
- *    gas and changes nothing.
+ *    chain only holds its own. Each call's funds wait in its escrow
+ *    account.
+ * 2. Runs the calls, before they expire: it gathers the submissions
+ *    calling one contract that became final within a short window, and
+ *    publishes a staple of its own blocks only: the take of each call's
+ *    funds from its escrow, that contract's `CONTRACT_ORDER` (listing the
+ *    calls in the order they run, and the contract revision they run
+ *    with) and an empty one pinning every contract whose state the calls
+ *    list. No one else can build a competing staple from them, and nothing
+ *    outside them changes what the calls do, so no caller can hold a
+ *    contract. A call its contract refuses still runs, as a failed call
+ *    that pays its gas and changes nothing. A call it never runs, its
+ *    caller refunds a little after it expires, with no sequencer. It takes
+ *    only calls that may run long enough for the run always to come first.
  * 3. Delivers what the calls paid anyone outside the staple, from the
  *    holding accounts it waits in, each in a staple of its own. A delivery
  *    the token's permissions refuse waits there for the payee to collect.
@@ -88,9 +89,9 @@ const VOTE_EXPIRY_SLOP_MS = 60_000;
 
 /**
  * How long the sequencer allows itself, by default, to make a call final
- * and claim its funds, in milliseconds.
+ * and run it, in milliseconds.
  */
-const DEFAULT_CLAIM_ALLOWANCE_MS = 60_000;
+const DEFAULT_RUN_ALLOWANCE_MS = 60_000;
 
 /** How often to ask representatives that are behind again, in milliseconds. */
 const RETRY_INTERVAL_MS = 100;
@@ -182,14 +183,14 @@ export interface KeetaAnchorContractsServerConfig extends KeetaAnchorMetadataSer
 	/** How long to wait for representatives that are behind, in milliseconds (3000 by default). */
 	catchUpMs?: number;
 	/**
-	 * How long it allows itself to make a call final and claim its funds,
-	 * in milliseconds (60,000 by default). It takes a call only if the call
+	 * How long it allows itself to make a call final and run it, in
+	 * milliseconds (60,000 by default). It takes a call only if the call
 	 * may run for at least this long plus the network's tolerance for block
-	 * dates (`Block.DATE_TOLERANCE_MS`): a caller can get a refund voted on
-	 * that long before the call expires, so this way the claim always comes
-	 * first.
+	 * dates (`Block.DATE_TOLERANCE_MS`): representatives give no vote on
+	 * running a call once it has expired by their clocks, which may be that
+	 * far ahead of this one.
 	 */
-	claimAllowanceMs?: number;
+	runAllowanceMs?: number;
 	/**
 	 * What each call costs its caller, so that none is free: `perCall` for
 	 * each `CONTRACT_CALL` in a block plus `perGas` for each unit of its gas
@@ -281,7 +282,7 @@ export class KeetaNetContractsAnchorHTTPServer extends KeetaAnchorMetadataServer
 		this.#maxBatchBlocks = config.maxBatchBlocks ?? DEFAULT_MAX_BATCH_BLOCKS;
 		this.#maxQueuedBlocks = config.maxQueuedBlocks ?? DEFAULT_MAX_QUEUED_BLOCKS;
 		this.#catchUpMs = config.catchUpMs ?? DEFAULT_CATCH_UP_MS;
-		this.#minValidForMs = KeetaNet.lib.Block.DATE_TOLERANCE_MS + (config.claimAllowanceMs ?? DEFAULT_CLAIM_ALLOWANCE_MS);
+		this.#minValidForMs = KeetaNet.lib.Block.DATE_TOLERANCE_MS + (config.runAllowanceMs ?? DEFAULT_RUN_ALLOWANCE_MS);
 		this.#fee = config.fee === undefined ? undefined : { ...config.fee, token: config.fee.token ?? config.client.baseToken };
 	}
 
@@ -532,39 +533,30 @@ export class KeetaNetContractsAnchorHTTPServer extends KeetaAnchorMetadataServer
 				throw(Errors.CallFailed.isInstance(error) ? error : new Errors.CallFailed({ kind: 'refused' }, `Representatives refused the call's block: ${errorMessage(error)}`));
 			}
 		}
-		for (const call of submission.calls) {
-			await this.#claim(call);
-		}
 	}
 
 	/**
-	 * Claim a final call's funds for its contract: the one block of the
-	 * call's escrow account, in a staple of its own. A call with no funds
-	 * needs none.
+	 * The take of a final call's funds for its contract, dated `date`: the
+	 * one block of the call's escrow account, which goes in the staple that
+	 * runs the call. `null` for a call with no funds.
 	 */
-	async #claim(call: Call): Promise<void> {
+	async #take(call: Call, date: Date): Promise<KeetaNetBlock | null> {
 		const { block, operationIndex } = call;
 		const escrow = KeetaNet.lib.Contract.escrowAddress(block.account, block.previous, operationIndex);
 		const memo = KeetaNet.lib.Contract.escrowMemo(block.hash, operationIndex);
 		const contract = KeetaNet.lib.Account.fromPublicKeyString(call.contract);
 		const operations = block.operations.flatMap((operation): BlockJSONOperations[] => (operation.type === OperationType.SEND && operation.to.comparePublicKey(escrow) ? [{ type: OperationType.SEND, to: contract, token: operation.token, amount: operation.amount, external: memo }] : []));
-		if (operations.length === 0 || await this.#client.client.getHeadBlock(escrow) !== null) {
-			return;
+		if (operations.length === 0) {
+			return(null);
 		}
-		const claim = await new KeetaNet.lib.Block.Builder({
+		return(await new KeetaNet.lib.Block.Builder({
 			account: escrow,
 			signer: this.sequencer.assertAccount(),
 			previous: KeetaNet.lib.Block.NO_PREVIOUS,
 			network: this.#client.network,
+			date,
 			operations
-		}).seal();
-		try {
-			await this.#vote([claim], { payFees: true });
-		} catch (error) {
-			if (await this.#client.client.getHeadBlock(escrow).catch(() => null) === null) {
-				throw(Errors.CallFailed.isInstance(error) ? error : new Errors.CallFailed({ kind: 'refused' }, `Representatives refused the claim of the call's funds: ${errorMessage(error)}`));
-			}
-		}
+		}).seal());
 	}
 
 	/** Make each submission's blocks final, rejecting those that cannot be; the rest, in order. */
@@ -605,8 +597,9 @@ export class KeetaNetContractsAnchorHTTPServer extends KeetaAnchorMetadataServer
 		await this.#waitForChains([...calls.keys()]);
 
 		/*
-		 * Representatives take the orderings in one order only: the ordering
-		 * of the contract called (listing its calls in the order they were
+		 * Representatives take the blocks in one order only: the takes of
+		 * the calls' funds, in the order the calls run, then the ordering of
+		 * the contract called (listing its calls in the order they were
 		 * submitted), then the pins of the contracts whose state the calls
 		 * list, by address.
 		 */
@@ -643,9 +636,17 @@ export class KeetaNetContractsAnchorHTTPServer extends KeetaAnchorMetadataServer
 			}).seal());
 		}
 
+		const takes: KeetaNetBlock[] = [];
+		for (const call of called === undefined ? [] : calls.get(called) ?? []) {
+			const take = await this.#take(call, new Date(now));
+			if (take !== null) {
+				takes.push(take);
+			}
+		}
+
 		let voteStaple: KeetaNetVoteStaple;
 		try {
-			voteStaple = await this.#vote(orders, { holdsContracts: true });
+			voteStaple = await this.#vote([...takes, ...orders], { holdsContracts: true });
 		} catch (error) {
 			// The staple may have landed even though the reply was lost.
 			const [first] = orders;

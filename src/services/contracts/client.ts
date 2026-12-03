@@ -48,15 +48,16 @@ export interface KeetaContractsAnchorFund {
 
 export interface KeetaContractsAnchorCallInput {
 	instruction: ContractInstruction;
-	/** The call's funds: the contract sees them as sent with the call. They wait in the call's escrow account until the sequencer claims them. */
+	/** The call's funds: the contract sees them as sent with the call. They wait in the call's escrow account until the staple that runs the call takes them. */
 	funds?: KeetaContractsAnchorFund[];
 	gasLimit?: bigint;
 	/**
 	 * The latest time the call may run (ten minutes from now by default):
-	 * if the sequencer has not claimed its funds by then, the caller can
-	 * take them back with `refund`, with no sequencer needed. A sequencer
-	 * takes a call only with at least its claim allowance plus the
-	 * network's tolerance for block dates left (six minutes by default).
+	 * if the sequencer has not run it by then, the caller can take its funds
+	 * back with `refund` a little later (`lib.Contract.refundDelayMs`), with
+	 * no sequencer needed. A sequencer takes a call only with at least its
+	 * run allowance plus the network's tolerance for block dates left (six
+	 * minutes by default).
 	 */
 	validUntil?: Date;
 	/** The sequencer's fee for ordering the call, sent to it in the same block (`KeetaContractsAnchorProvider.call` adds it) */
@@ -277,11 +278,10 @@ export class KeetaContractsAnchorClient {
 	}
 
 	/**
-	 * Take back the funds of a call that expired before its sequencer
-	 * claimed them: a block on the call's escrow account, signed by this
-	 * account (which signed the call), sending them back. No sequencer is
-	 * needed. Refused while the call may still run, or once its funds were
-	 * claimed.
+	 * Take back the funds of a call its sequencer never ran: a block on the
+	 * call's escrow account, signed by this account (which signed the call),
+	 * sending them back. No sequencer is needed. Refused until
+	 * `lib.Contract.refundDelayMs` after the call expires, or once it ran.
 	 */
 	async refund(callBlock: KeetaNetBlock, operationIndex: number): Promise<void> {
 		const escrow = KeetaNetLib.Contract.escrowAddress(callBlock.account, callBlock.previous, operationIndex);
