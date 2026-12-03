@@ -161,10 +161,13 @@ contractTest('a call\'s funds wait in its escrow until the sequencer claims them
 	const baseToken = world.client.baseToken;
 	const open = instruction(contract, [{ name: 'escrow', writable: true }], escrow.open(newAccount(), newAccount(), BigInt(Date.now() + 3_600_000)));
 
-	// A call that would expire before the sequencer could claim its funds is refused before anything is voted on.
-	const hurried = await contracts.callBlock({ instruction: open, funds: [{ token: baseToken, amount: 100n }], validUntil: new Date(Date.now() + 10_000) });
+	// A call with too little time left is refused before anything is voted on: its caller could get a refund voted
+	// on as early as the network's tolerance for block dates before it expires, and the sequencer allows itself a
+	// minute on top to claim it first.
+	const least = KeetaNet.lib.Block.DATE_TOLERANCE_MS + 60_000;
+	const hurried = await contracts.callBlock({ instruction: open, funds: [{ token: baseToken, amount: 100n }], validUntil: new Date(Date.now() + least - 10_000) });
 	const refused = await provider.submit([hurried]).catch((error: unknown) => error);
-	expect(Errors.CallFailed.isInstance(refused) && refused.kind === 'invalidBlock' && refused.message.includes('at least 60 seconds')).toBe(true);
+	expect(Errors.CallFailed.isInstance(refused) && refused.kind === 'invalidBlock' && refused.message.includes(`at least ${least / 1000} seconds`)).toBe(true);
 
 	// Alice publishes a call herself and never gives it to the sequencer: its 100 wait in its escrow account.
 	const unclaimed = await contracts.callBlock({ instruction: open, funds: [{ token: baseToken, amount: 100n }], validUntil: new Date(Date.now() + 2_000) });
