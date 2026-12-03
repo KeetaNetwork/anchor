@@ -510,13 +510,11 @@ async function buildASN1(plaintext: Buffer, encryptionOptions?: ASN1Options, sig
 			throw(new EncryptedContainerError('SIGNER_REQUIRES_PRIVATE_KEY', 'Signer account must have a private key'));
 		}
 
-		// Hash the compressed plaintext with SHA3-256
-		const digestHash = crypto.createHash('sha3-256');
-		digestHash.update(compressedPlaintext);
-		const digest = digestHash.digest();
-
-		// Sign the digest
-		const signatureBuffer = await signer.sign(bufferToArrayBuffer(digest), { raw: true });
+		/*
+		 * Account.sign() hashes with SHA3-256, so this is the same signature as a raw
+		 * signature over the digest. An external signer gets the content and can check it.
+		 */
+		const signatureBuffer = await signer.sign(bufferToArrayBuffer(compressedPlaintext));
 
 		// Get signature as Buffer
 		let signature: Buffer;

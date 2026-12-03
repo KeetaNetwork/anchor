@@ -525,4 +525,33 @@ describe('Encrypted Container Signing Tests', function() {
 			expect(await container.verifySignature()).toBe(true);
 		});
 	});
+
+	test('external signer gets the compressed content and signs the same container as before', async function() {
+		const signRequests: { data: ArrayBuffer; options: Parameters<Account['sign']>[1] }[] = [];
+		const externalKeyPair = new Account.ExternalKeyPair({
+			sign: async function(data, options) {
+				signRequests.push({ data, options });
+				return(await testAccount1.sign(data, options));
+			},
+			supportsEncryption: false
+		}, testAccount1.publicKey.get(), testAccount1.keyType, true);
+		const externalSigner = new Account(externalKeyPair);
+
+		const container = EncryptedContainer.EncryptedContainer.fromPlaintext(testData, null, { locked: false, signer: externalSigner });
+		const encoded = arrayBufferLikeToBuffer(await container.getEncodedBuffer());
+
+		expect(signRequests).toHaveLength(1);
+		const [signRequest] = signRequests;
+		const signedContent = await KeetaNetLib.Utils.Buffer.ZlibInflateAsync(signRequest?.data ?? new ArrayBuffer(0));
+		expect(Buffer.from(signedContent).toString('utf-8')).toBe('Test content');
+		expect(signRequest?.options?.raw).toBe(false);
+		expect(signRequest?.options?.ancillaryData).toBeUndefined();
+
+		/* The DER that the raw digest signature produced, so containers stay byte compatible */
+		expect(encoded.toString('hex').toUpperCase()).toBe('30819C020101A11830160414789C0B492D2E5148CECF2B49CD2B01001DA904BCA27D307B02010380220002A64162287FB9CBEFDCB195123D1219C0E374EB56AC1A3ADA733B335F52CBD87B060960864801650304020806052B8104000A04403FDF506789FBFAF57FFD46711BA0F187E200023DC64BEA34543385739639DC424678E24E8320F75BC901D041D4E26BFE896DC8D5E8B1E300D18287445559766F');
+
+		const decoded = EncryptedContainer.EncryptedContainer.fromEncodedBuffer(encoded, null);
+		expect(decoded.getSigningAccount()?.comparePublicKey(testAccount1)).toBe(true);
+		expect(await decoded.verifySignature()).toBe(true);
+	});
 });
