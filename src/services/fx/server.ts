@@ -4,7 +4,8 @@ import { KeetaAnchorMetadataServer } from '../../lib/anchor-metadata-server.js';
 import * as KeetaNet from '@keetanetwork/keetanet-client';
 import {
 	KeetaAnchorError,
-	KeetaAnchorUserError
+	KeetaAnchorUserError,
+	KeetaAnchorUserValidationError
 } from '../../lib/error.js';
 import {
 	assertConversionInputCanonicalJSON,
@@ -48,6 +49,39 @@ import type { SharedAnchorMetadataLegalExtension } from '../../lib/metadata.type
 import { Buffer } from '../../lib/utils/buffer.js';
 
 /**
+ * Run a typia assertion on user-supplied input, turning a type guard
+ * failure into a {@link KeetaAnchorUserValidationError} so the HTTP
+ * server answers 400 with the offending field instead of 500.
+ */
+function assertUserInput<T>(assert: (input: unknown) => T, input: unknown): T {
+	try {
+		return(assert(input));
+	} catch (error) {
+		if (KeetaAnchorUserValidationError.isTypeGuardErrorLike(error)) {
+			throw(KeetaAnchorUserValidationError.fromTypeGuardError(error));
+		}
+
+		throw(error);
+	}
+}
+
+/**
+ * Extract the "request" member of a POST body, rejecting a missing or
+ * malformed body as a user error.
+ */
+function getPostRequest(postData: unknown): unknown {
+	if (!postData || typeof postData !== 'object') {
+		throw(new KeetaAnchorUserError('No POST data provided'));
+	}
+
+	if (!('request' in postData)) {
+		throw(new KeetaAnchorUserError('POST data missing request'));
+	}
+
+	return(postData.request);
+}
+
+/**
  * Enable additional runtime "paranoid" checks in the FX server.
  *
  * This may have a small performance impact but increases safety
@@ -58,6 +92,26 @@ import { Buffer } from '../../lib/utils/buffer.js';
  * misconfigurations so it is enabled by default for now.
  */
 const PARANOID = true;
+
+/**
+ * Starting reference amount, in quote asset base units, for prices derived
+ * from estimates when no `referenceAmount` is configured.
+ */
+const MARKET_PRICE_DEFAULT_REFERENCE_AMOUNT = 1000n;
+
+/**
+ * Smallest converted amount, in base asset base units, that a derived
+ * price aims for: about six significant digits.
+ */
+const MARKET_PRICE_MINIMUM_CONVERTED_AMOUNT = 1_000_000n;
+
+const MARKET_PRICE_SCALE_FACTOR = 1000n;
+
+/**
+ * Up to 1000 * 1000^12 = 10^39 base units, enough for an 18 decimal
+ * place quote asset priced in a 0 decimal place base asset.
+ */
+const MARKET_PRICE_MAX_SCALE_STEPS = 12;
 
 /**
  * Controls Cache-Control for GET /api/getMarketPrices responses.
@@ -88,8 +142,8 @@ export type KeetaFXAnchorMarketPricesConfig = {
 	cacheControl?: KeetaFXAnchorMarketPricesCacheControl;
 
 	/**
-	 * Reference quote amount used when deriving prices from estimate
-	 * rate data. Defaults to `1000n`. Ignored when `get` is provided.
+	 * Reference quote amount in base units. When omitted, it starts at 1000n and grows by 1000x until the converted amount is precise.
+	 * That can take up to 13 estimates per quote asset, so set `cacheControl` when estimates call an external API. Ignored when `get` is provided.
 	 */
 	referenceAmount?: bigint;
 
@@ -1323,17 +1377,38 @@ abstract class BaseKeetaNetFXAnchorHTTPServer<ConfigType extends SharedHTTPServe
 			return(await config.get(request));
 		}
 
-		const referenceAmount = config.referenceAmount ?? 1000n;
 		const onQuoteError = config.onQuoteError ?? 'omit';
+		const estimate = async (quoteAsset: typeof request.quoteAssets[number], amount: bigint) => {
+			const rateAndFee = await this.getUnsignedQuoteData({
+				from: quoteAsset,
+				to: request.base,
+				amount: amount.toString(),
+				affinity: 'from'
+			}, 'estimate');
+
+			return({ referenceAmount: amount, convertedAmount: rateAndFee.convertedAmount });
+		};
+
 		const quoteAssetEntries = await Promise.all(request.quoteAssets.map(async (quoteAsset) => {
-			let rateAndFee;
+			let sample;
 			try {
-				rateAndFee = await this.getUnsignedQuoteData({
-					from: quoteAsset,
-					to: request.base,
-					amount: referenceAmount.toString(),
-					affinity: 'from'
-				}, 'estimate');
+				if (config.referenceAmount !== undefined) {
+					sample = await estimate(quoteAsset, config.referenceAmount);
+				} else {
+					sample = await estimate(quoteAsset, MARKET_PRICE_DEFAULT_REFERENCE_AMOUNT);
+					for (let step = 0; step < MARKET_PRICE_MAX_SCALE_STEPS && sample.convertedAmount < MARKET_PRICE_MINIMUM_CONVERTED_AMOUNT; step++) {
+						try {
+							sample = await estimate(quoteAsset, sample.referenceAmount * MARKET_PRICE_SCALE_FACTOR);
+						} catch (error) {
+							/*
+							 * A larger amount can fall outside the
+							 * provider's limits; keep the last good ratio.
+							 */
+							this.logger.debug('GET /api/getMarketPrices', `Stopped scaling reference amount for quote asset ${quoteAsset} against base ${request.base}:`, error);
+							break;
+						}
+					}
+				}
 			} catch (error) {
 				this.logger.error('GET /api/getMarketPrices', `Failed to derive price for quote asset ${quoteAsset} against base ${request.base}:`, error);
 				if (onQuoteError === 'throw') {
@@ -1342,8 +1417,9 @@ abstract class BaseKeetaNetFXAnchorHTTPServer<ConfigType extends SharedHTTPServe
 				return(null);
 			}
 
-			if (referenceAmount === 0n || rateAndFee.convertedAmount === 0n) {
-				const error = new Error(`Invalid market price ratio for quote asset ${quoteAsset} against base ${request.base}: quote=${referenceAmount.toString()} base=${rateAndFee.convertedAmount.toString()}`);
+			const { referenceAmount, convertedAmount } = sample;
+			if (referenceAmount === 0n || convertedAmount === 0n) {
+				const error = new Error(`Invalid market price ratio for quote asset ${quoteAsset} against base ${request.base}: quote=${referenceAmount.toString()} base=${convertedAmount.toString()}`);
 				this.logger.error('GET /api/getMarketPrices', error.message);
 				if (onQuoteError === 'throw') {
 					throw(error);
@@ -1354,7 +1430,7 @@ abstract class BaseKeetaNetFXAnchorHTTPServer<ConfigType extends SharedHTTPServe
 			return([quoteAsset, {
 				valueRatio: {
 					quote: referenceAmount.toString(),
-					base: rateAndFee.convertedAmount.toString()
+					base: convertedAmount.toString()
 				}
 			}] as const);
 		}));
@@ -1405,14 +1481,7 @@ abstract class BaseKeetaNetFXAnchorHTTPServer<ConfigType extends SharedHTTPServe
 		 * Setup the request handler for an estimate request
 		 */
 		routes['POST /api/getEstimate'] = async (_ignore_params, postData) => {
-			if (!postData || typeof postData !== 'object') {
-				throw(new Error('No POST data provided'));
-			}
-			if (!('request' in postData)) {
-				throw(new Error('POST data missing request'));
-			}
-
-			const conversion = assertConversionInputCanonicalJSON(postData.request);
+			const conversion = assertUserInput(assertConversionInputCanonicalJSON, getPostRequest(postData));
 			const rateAndFee = await this.getUnsignedQuoteData(conversion, 'estimate');
 
 			let requiresQuoteBody: { canPerformExchange: false; } | { requiresQuote: true } | { requiresQuote: false; account: KeetaNetAccount | KeetaNetStorageAccount; };
@@ -1475,13 +1544,13 @@ abstract class BaseKeetaNetFXAnchorHTTPServer<ConfigType extends SharedHTTPServe
 					throw(new KeetaAnchorUserError('Missing base parameter'));
 				}
 
-				const base = assertKeetaNetTokenPublicKeyString(baseParameter.trim());
+				const base = assertUserInput(assertKeetaNetTokenPublicKeyString, baseParameter.trim());
 				const quoteAssets = quoteAssetsParameter.split(',').map(function(token) {
 					return(token.trim());
 				}).filter(function(token) {
 					return(token.length > 0);
 				}).map(function(token) {
-					return(assertKeetaNetTokenPublicKeyString(token));
+					return(assertUserInput(assertKeetaNetTokenPublicKeyString, token));
 				});
 
 				if (quoteAssets.length === 0) {
@@ -1647,15 +1716,7 @@ export class KeetaNetFXAnchorHTTPServer extends BaseKeetaNetFXAnchorHTTPServer<K
 				throw(new Errors.QuoteIssuanceDisabled());
 			}
 
-			if (!postData || typeof postData !== 'object') {
-				throw(new Error('No POST data provided'));
-			}
-
-			if (!('request' in postData)) {
-				throw(new Error('POST data missing request'));
-			}
-
-			const conversion = assertConversionInputCanonicalJSON(postData.request);
+			const conversion = assertUserInput(assertConversionInputCanonicalJSON, getPostRequest(postData));
 			const rateAndFee = await this.getUnsignedQuoteData(conversion, 'quote');
 
 			const unsignedQuote: Omit<KeetaFXAnchorQuoteJSON, 'signed'> = KeetaNet.lib.Utils.Conversion.toJSONSerializable({
@@ -1679,15 +1740,7 @@ export class KeetaNetFXAnchorHTTPServer extends BaseKeetaNetFXAnchorHTTPServer<K
 		}
 
 		routes['POST /api/createExchange'] = async (_ignore_params, postData) => {
-			if (!postData || typeof postData !== 'object') {
-				throw(new Error('No POST data provided'));
-			}
-
-			if (!('request' in postData)) {
-				throw(new Error('POST data missing request'));
-			}
-
-			const request = assertKeetaFXAnchorClientCreateExchangeRequestJSON(postData.request);
+			const request = assertUserInput(assertKeetaFXAnchorClientCreateExchangeRequestJSON, getPostRequest(postData));
 
 			if (!('block' in request) || typeof request.block !== 'string') {
 				throw(new Error('Block was not provided in exchange request'));

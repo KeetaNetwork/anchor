@@ -171,22 +171,22 @@ contractTest('a call\'s funds wait in its escrow until the staple that runs it t
 
 	// Alice publishes a call herself and never gives it to the sequencer: its 100 wait in its escrow account.
 	const validUntil = new Date(Date.now() + 2_000);
-	const unrun = await contracts.callBlock({ instruction: open, funds: [{ token: baseToken, amount: 100n }], validUntil });
-	await world.client.client.transmit([unrun]);
-	contracts.published(unrun);
-	const escrowAccount = KeetaNet.lib.Contract.escrowAddress(alice, unrun.previous, 1);
+	const neverRun = await contracts.callBlock({ instruction: open, funds: [{ token: baseToken, amount: 100n }], validUntil });
+	await world.client.client.transmit([neverRun]);
+	contracts.published(neverRun);
+	const escrowAccount = KeetaNet.lib.Contract.escrowAddress(alice, neverRun.previous, 1);
 	expect(await world.balance(escrowAccount)).toBe(100n);
 	expect(await world.balance(alice)).toBe(900n);
 
 	// Not until a little after it expires (so a refund never competes with a run the sequencer is still getting votes
 	// for); then she takes them back herself, with no sequencer.
-	await expect(contracts.refund(unrun, 1)).rejects.toThrow();
+	await expect(contracts.refund(neverRun, 1)).rejects.toThrow();
 	vi.useFakeTimers({ toFake: ['Date'] });
 	try {
 		vi.setSystemTime(validUntil.valueOf() + KeetaNet.lib.Contract.refundDelayMs - 60_000);
-		await expect(contracts.refund(unrun, 1)).rejects.toThrow();
+		await expect(contracts.refund(neverRun, 1)).rejects.toThrow();
 		vi.setSystemTime(validUntil.valueOf() + KeetaNet.lib.Contract.refundDelayMs + 60_000);
-		await contracts.refund(unrun, 1);
+		await contracts.refund(neverRun, 1);
 	} finally {
 		vi.useRealTimers();
 	}
