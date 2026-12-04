@@ -150,13 +150,16 @@ export type KeetaFXAnchorEstimateResponse = ({
 	error: string;
 });
 
+/**
+ * Base-unit exchange rate: a client converts with amount * base / quote. Not a whole-token price.
+ */
 export type KeetaFXAnchorMarketPriceRatio = {
 	/**
-	 * Amount of the base (destination) token in the price ratio
+	 * Amount of the base (destination) token in the price ratio, in base units
 	 */
 	base: string;
 	/**
-	 * Amount of the quote (source) token in the price ratio
+	 * Amount of the quote (source) token in the price ratio, in base units
 	 */
 	quote: string;
 };

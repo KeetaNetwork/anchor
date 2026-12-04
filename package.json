@@ -1,7 +1,31 @@
 {
 	"name": "@keetanetwork/anchor",
-	"version": "0.0.115",
-	"description": "KeetaNetwork Network Anchor",
+	"version": "0.1.1",
+	"description": "Keeta Network Anchor SDK for TypeScript: FX, asset movement, KYC and username clients, plus the server toolkit for building Anchors.",
+	"keywords": [
+		"keeta",
+		"keeta-network",
+		"keetanet",
+		"anchor",
+		"anchor-sdk",
+		"blockchain",
+		"payments",
+		"fx",
+		"stablecoin",
+		"on-ramp",
+		"off-ramp",
+		"kyc",
+		"bridge",
+		"typescript"
+	],
+	"homepage": "https://github.com/KeetaNetwork/anchor#readme",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/KeetaNetwork/anchor.git"
+	},
+	"bugs": {
+		"url": "https://github.com/KeetaNetwork/anchor/issues"
+	},
 	"main": "client/index.js",
 	"scripts": {
 		"eslint": "eslint",
@@ -27,7 +51,7 @@
 		"@cspell/dict-typescript": "3.2.3",
 		"@google-cloud/firestore": "8.2.0",
 		"@keetanetwork/eslint-config-typescript": "1.4.9",
-		"@keetanetwork/keetanet-node": "file:vendor/dynamic/keetanetwork-keetanet-node-78a4b51eeb01ad0163a523c698cb0b357defea33.tgz",
+		"@keetanetwork/keetanet-node": "file:vendor/dynamic/keetanetwork-keetanet-node-9ec6331568891df76577467fee76901e9b3c1185.tgz",
 		"@types/asn1js": "2.0.2",
 		"@types/node": "24.19.0",
 		"@types/pg": "8.15.6",
@@ -45,7 +69,7 @@
 	},
 	"dependencies": {
 		"@keetanetwork/currency-info": "1.2.9",
-		"@keetanetwork/keetanet-client": "file:vendor/dynamic/keetanetwork-keetanet-client-78a4b51eeb01ad0163a523c698cb0b357defea33.tgz",
+		"@keetanetwork/keetanet-client": "file:vendor/dynamic/keetanetwork-keetanet-client-9ec6331568891df76577467fee76901e9b3c1185.tgz",
 		"@noble/hashes": "1.5.0",
 		"typia": "12.2.1"
 	},
