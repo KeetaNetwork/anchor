@@ -32,8 +32,7 @@ import KeetaAnchorQueueStorageDriverRedis from './drivers/queue_redis.js';
 import KeetaAnchorQueueStorageDriverPostgres from './drivers/queue_postgres.js';
 import KeetaAnchorQueueStorageDriverFirestore from './drivers/queue_firestore.js';
 
-import * as sqlite from 'sqlite';
-import * as sqlite3 from 'sqlite3';
+import { DatabaseSync } from 'node:sqlite';
 import { createClient } from 'redis';
 import type { RedisClientType } from 'redis';
 import * as pg from 'pg';
@@ -149,12 +148,8 @@ const drivers: {
 			const filePath = path.join(os.tmpdir(), `anchor-queue-tests-${RunKey}-${key}.sqlite3.db`);
 
 			const queue = new KeetaAnchorQueueStorageDriverSQLite3({
-				db: async function() {
-					return(await sqlite.open({
-						filename: filePath,
-						driver: sqlite3.Database,
-						mode: sqlite3.OPEN_READWRITE | sqlite3.OPEN_CREATE
-					}));
+				db: function() {
+					return(new DatabaseSync(filePath));
 				},
 				id: key,
 				logger: logger,

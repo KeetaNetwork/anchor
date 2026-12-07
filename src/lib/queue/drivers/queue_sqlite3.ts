@@ -23,7 +23,111 @@ import { asleep } from '../../utils/asleep.js';
 import type { Logger } from '../../log/index.ts';
 import type { JSONSerializable } from '../../utils/json.js';
 
-import type * as sqlite from 'sqlite';
+import type { DatabaseSync, SQLInputValue, StatementResultingChanges } from 'node:sqlite';
+
+/**
+ * SQLite primary result codes for a busy or locked database. node:sqlite
+ * reports these as `ERR_SQLITE_ERROR` errors that carry the (possibly
+ * extended) result code in `errcode`.
+ */
+const SQLITE_BUSY = 5;
+const SQLITE_LOCKED = 6;
+
+function isSQLiteBusyError(error: unknown): boolean {
+	if (typeof error !== 'object' || error === null) {
+		return(false);
+	}
+
+	if ('errcode' in error && typeof error.errcode === 'number') {
+		const primaryCode = error.errcode & 0xff;
+		if (primaryCode === SQLITE_BUSY || primaryCode === SQLITE_LOCKED) {
+			return(true);
+		}
+	}
+
+	if (error instanceof Error) {
+		return(error.message.includes('SQLITE_BUSY') || error.message.includes('SQLITE_LOCKED'));
+	}
+
+	return(false);
+}
+
+/**
+ * A bound parameter: an SQL value, or a queue request ID (a string at
+ * runtime, but branded in its type)
+ */
+type SQLiteParam = SQLInputValue | KeetaAnchorQueueRequestID;
+
+function toSQLInputValue(value: SQLiteParam): SQLInputValue {
+	if (value === null || typeof value === 'string' || typeof value === 'number' || typeof value === 'bigint' || ArrayBuffer.isView(value)) {
+		return(value);
+	}
+
+	return(String(value));
+}
+
+/**
+ * Async wrapper around the synchronous node:sqlite `DatabaseSync`, with the
+ * subset of the former `sqlite` package API this driver uses.
+ *
+ * Each call first yields to the event loop, so that other connections in
+ * this process can finish their transactions between statements.
+ */
+class SQLiteDatabase {
+	readonly #db: DatabaseSync;
+
+	constructor(db: DatabaseSync) {
+		this.#db = db;
+	}
+
+	async #runSync<T>(fn: () => T): Promise<T> {
+		await new Promise<void>(function(resolve) {
+			setImmediate(resolve);
+		});
+
+		return(fn());
+	}
+
+	async exec(sql: string): Promise<void> {
+		await this.#runSync(() => {
+			this.#db.exec(sql);
+		});
+	}
+
+	async run(sql: string, ...params: SQLiteParam[]): Promise<StatementResultingChanges> {
+		return(await this.#runSync(() => {
+			return(this.#db.prepare(sql).run(...params.map(toSQLInputValue)));
+		}));
+	}
+
+	async get<T>(sql: string, ...params: SQLiteParam[]): Promise<T | undefined> {
+		return(await this.#runSync(() => {
+			/*
+			 * Callers supply T for the row shape; node:sqlite only types
+			 * rows as string-keyed maps of SQL output values
+			 */
+			// eslint-disable-next-line @typescript-eslint/consistent-type-assertions
+			return(this.#db.prepare(sql).get(...params.map(toSQLInputValue)) as T | undefined);
+		}));
+	}
+
+	async all<T>(sql: string, ...params: SQLiteParam[]): Promise<T> {
+		return(await this.#runSync(() => {
+			/*
+			 * Callers supply T for the row-array shape; node:sqlite only
+			 * types rows as string-keyed maps of SQL output values
+			 */
+			// eslint-disable-next-line @typescript-eslint/consistent-type-assertions
+			return(this.#db.prepare(sql).all(...params.map(toSQLInputValue)) as T);
+		}));
+	}
+
+	async close(): Promise<void> {
+		await this.#runSync(() => {
+			this.#db.close();
+		});
+	}
+}
 
 type QueueEntryRow = {
 	id: string;
@@ -43,7 +147,7 @@ type IdempotentRow = {
 
 export default class KeetaAnchorQueueStorageDriverSQLite3<QueueRequest extends JSONSerializable = JSONSerializable, QueueResult extends JSONSerializable = JSONSerializable> implements KeetaAnchorQueueStorageDriver<QueueRequest, QueueResult> {
 	private readonly logger: Logger | undefined;
-	private dbInternal: (() => Promise<sqlite.Database>) | null = null;
+	private dbInternal: (() => Promise<DatabaseSync> | DatabaseSync) | null = null;
 	private dbInitializationPromise?: Promise<boolean>;
 
 	readonly name = 'KeetaAnchorQueueStorageDriverSQLite3';
@@ -52,7 +156,7 @@ export default class KeetaAnchorQueueStorageDriverSQLite3<QueueRequest extends J
 	private readonly pathStr: string;
 	private toctouDelay: (() => Promise<void>) | undefined = undefined;
 
-	constructor(options: NonNullable<ConstructorParameters<KeetaAnchorQueueStorageDriverConstructor<QueueRequest, QueueResult>>[0]> & { db: () => Promise<sqlite.Database>; }) {
+	constructor(options: NonNullable<ConstructorParameters<KeetaAnchorQueueStorageDriverConstructor<QueueRequest, QueueResult>>[0]> & { db: () => Promise<DatabaseSync> | DatabaseSync; }) {
 		this.id = options?.id ?? crypto.randomUUID();
 		this.logger = options?.logger;
 		this.dbInternal = options.db;
@@ -63,14 +167,19 @@ export default class KeetaAnchorQueueStorageDriverSQLite3<QueueRequest extends J
 		this.methodLogger('new')?.debug('Initialized SQLite3 queue storage driver with DB:', options.db);
 	}
 
-	private async initializeDBConnection(db: sqlite.Database): Promise<sqlite.Database> {
-		this.methodLogger('initializeDBConnection')?.debug('Setting DB connection parameters (WAL mode, synchronous=normal)');
+	private async initializeDBConnection(db: SQLiteDatabase): Promise<SQLiteDatabase> {
+		this.methodLogger('initializeDBConnection')?.debug('Setting DB connection parameters (WAL mode, synchronous=normal, no busy timeout)');
+		/*
+		 * node:sqlite runs on the main thread, so a busy timeout would block
+		 * the event loop while the lock holder, often another connection in
+		 * this process, cannot make progress. Fail at once instead and let
+		 * runWithBusyHandler() back off asynchronously.
+		 */
 		await db.exec(`
 			PRAGMA journal_mode = WAL;
 			PRAGMA synchronous = NORMAL;
+			PRAGMA busy_timeout = 0;
 		`);
-
-		db.configure('busyTimeout', 100);
 
 		if (this.dbInitializationPromise) {
 			await this.dbInitializationPromise;
@@ -152,20 +261,18 @@ export default class KeetaAnchorQueueStorageDriverSQLite3<QueueRequest extends J
 			} catch (error: unknown) {
 				lastError = error;
 
-				if (error instanceof Error) {
-					if (error.message.includes('SQLITE_BUSY') || error.message.includes('SQLITE_LOCKED')) {
-						logger?.debug('Database is busy or locked');
+				if (isSQLiteBusyError(error)) {
+					logger?.debug('Database is busy or locked');
 
-						const minBackoff = 100;
-						const maxBackoff = 30_000;
-						const backoffIntervalSize = Math.min(maxBackoff - minBackoff, (retry + 50) ** 2);
-						const backoff = Math.round((Math.random() * backoffIntervalSize)) + minBackoff;
+					const minBackoff = 100;
+					const maxBackoff = 30_000;
+					const backoffIntervalSize = Math.min(maxBackoff - minBackoff, (retry + 50) ** 2);
+					const backoff = Math.round((Math.random() * backoffIntervalSize)) + minBackoff;
 
-						logger?.debug(`Retrying DB operation in ${backoff}ms (retry #${retry}) (interval size: ${backoffIntervalSize}ms, min: ${minBackoff}ms, max: ${maxBackoff}ms) from`, new Error().stack);
-						await asleep(backoff);
+					logger?.debug(`Retrying DB operation in ${backoff}ms (retry #${retry}) (interval size: ${backoffIntervalSize}ms, min: ${minBackoff}ms, max: ${maxBackoff}ms) from`, new Error().stack);
+					await asleep(backoff);
 
-						continue;
-					}
+					continue;
 				}
 
 				throw(error);
@@ -174,7 +281,7 @@ export default class KeetaAnchorQueueStorageDriverSQLite3<QueueRequest extends J
 		throw(lastError);
 	}
 
-	private newDBConnection(): Promise<{ db: sqlite.Database; [Symbol.asyncDispose]: () => Promise<void>; }> {
+	private newDBConnection(): Promise<{ db: SQLiteDatabase; [Symbol.asyncDispose]: () => Promise<void>; }> {
 		if (this.dbInternal === null) {
 			throw(new Error('Database connection is not available'));
 		}
@@ -186,7 +293,7 @@ export default class KeetaAnchorQueueStorageDriverSQLite3<QueueRequest extends J
 				}
 
 				this.methodLogger('newDBConnection')?.debug('Opening new DB connection');
-				const db = await this.dbInternal();
+				const db = new SQLiteDatabase(await this.dbInternal());
 
 				return({
 					db: await this.initializeDBConnection(db),
@@ -199,7 +306,7 @@ export default class KeetaAnchorQueueStorageDriverSQLite3<QueueRequest extends J
 		})());
 	}
 
-	private async dbTransaction<T>(className: string, fn: (db: sqlite.Database) => Promise<T>): Promise<T> {
+	private async dbTransaction<T>(className: string, fn: (db: SQLiteDatabase) => Promise<T>): Promise<T> {
 		await using dbConnection = await this.newDBConnection();
 		const db = dbConnection.db;
 		const logger = this.methodLogger(className);
@@ -357,7 +464,7 @@ export default class KeetaAnchorQueueStorageDriverSQLite3<QueueRequest extends J
 
 			await this.toctouDelay?.();
 
-			if (oldStatus && result.changes === 0) {
+			if (oldStatus && Number(result.changes) === 0) {
 				const currentEntry = await db.get<{ status: KeetaAnchorQueueStatus }>('SELECT status FROM queue_entries WHERE id = ? AND path = ?', id, this.pathStr);
 				if (currentEntry) {
 					throw(new Errors.IncorrectStateAssertedError(id, oldStatus, currentEntry.status));
@@ -519,7 +626,7 @@ export default class KeetaAnchorQueueStorageDriverSQLite3<QueueRequest extends J
 				...matchParams
 			);
 
-			const deleted = result.changes ?? 0;
+			const deleted = Number(result.changes);
 			if (deleted > 0) {
 				logger?.debug(`Deleted ${deleted} entries from queue ${this.id}`);
 			}
