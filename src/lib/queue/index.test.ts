@@ -400,6 +400,43 @@ const drivers: {
 	}
 };
 
+test('SQLite3 driver sets up its schema again after the database was busy', async function() {
+	const filePath = path.join(os.tmpdir(), `anchor-queue-tests-${RunKey}-busy-schema.sqlite3.db`);
+	await using cleanup = new AsyncDisposableStack();
+	cleanup.defer(function() {
+		for (const addFileSuffix of ['', '-shm', '-wal']) {
+			try {
+				fs.unlinkSync(`${filePath}${addFileSuffix}`);
+			} catch {
+				/* Ignore */
+			}
+		}
+	});
+
+	/*
+	 * Another connection holds the write lock on a new database file, so
+	 * the driver's first schema setup fails with SQLITE_BUSY
+	 */
+	const lockHolder = new DatabaseSync(filePath);
+	lockHolder.exec('PRAGMA journal_mode = WAL; BEGIN IMMEDIATE; CREATE TABLE lock_holder (id INTEGER);');
+
+	await using queue = new KeetaAnchorQueueStorageDriverSQLite3({
+		db: function() {
+			return(new DatabaseSync(filePath));
+		},
+		logger: logger
+	});
+
+	const added = queue.add({ key: 'value' });
+	await asleep(500);
+	lockHolder.exec('COMMIT');
+	lockHolder.close();
+
+	const id = await added;
+	const entry = await queue.get(id);
+	expect(entry?.request).toEqual({ key: 'value' });
+}, 30_000);
+
 test('Queue Runner Basic Tests', async function() {
 	type RequestType = {
 		key: string;

@@ -45,10 +45,6 @@ function isSQLiteBusyError(error: unknown): boolean {
 		}
 	}
 
-	if (error instanceof Error) {
-		return(error.message.includes('SQLITE_BUSY') || error.message.includes('SQLITE_LOCKED'));
-	}
-
 	return(false);
 }
 
@@ -148,7 +144,7 @@ type IdempotentRow = {
 export default class KeetaAnchorQueueStorageDriverSQLite3<QueueRequest extends JSONSerializable = JSONSerializable, QueueResult extends JSONSerializable = JSONSerializable> implements KeetaAnchorQueueStorageDriver<QueueRequest, QueueResult> {
 	private readonly logger: Logger | undefined;
 	private dbInternal: (() => Promise<DatabaseSync> | DatabaseSync) | null = null;
-	private dbInitializationPromise?: Promise<boolean>;
+	private dbInitializationPromise: Promise<boolean> | undefined;
 
 	readonly name = 'KeetaAnchorQueueStorageDriverSQLite3';
 	readonly id: string;
@@ -187,7 +183,7 @@ export default class KeetaAnchorQueueStorageDriverSQLite3<QueueRequest extends J
 		}
 
 		this.methodLogger('initializeDBConnection')?.debug('Initializing DB schema for queue storage driver');
-		this.dbInitializationPromise = (async function() {
+		const initialization = (async function() {
 			await db.exec(`
 				CREATE TABLE IF NOT EXISTS queue_entries (
 					id TEXT NOT NULL,
@@ -222,8 +218,21 @@ export default class KeetaAnchorQueueStorageDriverSQLite3<QueueRequest extends J
 
 			return(true);
 		})();
+		this.dbInitializationPromise = initialization;
 
-		await this.dbInitializationPromise;
+		try {
+			await initialization;
+		} catch (error: unknown) {
+			/*
+			 * Do not cache a failed schema setup (for example, the database
+			 * was busy): let the next busy retry run it again
+			 */
+			if (this.dbInitializationPromise === initialization) {
+				this.dbInitializationPromise = undefined;
+			}
+
+			throw(error);
+		}
 
 		return(db);
 	}
