@@ -549,7 +549,17 @@ async function buildASN1(plaintext: Buffer, encryptionOptions?: ASN1Options, sig
 }
 
 function parseASN1Bare(input: Buffer, acceptableEncryptionAlgorithms = ['aes-256-cbc', 'null']) {
-	const inputSequence = ASN1toJS(bufferToArrayBuffer(input));
+	let inputSequence;
+	try {
+		inputSequence = ASN1toJS(bufferToArrayBuffer(input));
+	} catch {
+		/*
+		 * The native ASN.1 decoder throws a plain Error for DER it cannot
+		 * decode, such as a truncated buffer
+		 */
+		throw(new EncryptedContainerError('MALFORMED_BASE_FORMAT', 'Malformed data detected (cannot decode ASN.1)'));
+	}
+
 	if (!isArray(inputSequence) || inputSequence.length < 2) {
 		throw(new EncryptedContainerError('MALFORMED_BASE_FORMAT', 'Malformed data detected (incorrect base format)'));
 	}
