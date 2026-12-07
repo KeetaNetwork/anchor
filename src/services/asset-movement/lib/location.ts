@@ -1,6 +1,6 @@
 import { assertNever } from "../../../lib/utils/never.js";
 import type { BankAccountAddressObfuscated, MobileWalletAddressObfuscated } from "../common.js";
-import { assertBankAccountType, assertMobileWalletAccountType, isTronNetworkAlias } from "./location.generated.js";
+import { assertBankAccountType, assertMobileWalletAccountType, isMoneroNetworkAlias, isTronNetworkAlias } from "./location.generated.js";
 import { Buffer } from '../../../lib/utils/buffer.js';
 
 interface BaseLocation<Type extends 'chain' | 'bank-account' | 'mobile-wallet'> {
@@ -57,6 +57,13 @@ export type ChainLocation = {
 		 * Note: this is not the chain ID, but a human-readable alias because tron does not use chain/network IDs or any similar way to differentiate networks
 		 */
 		networkAlias: 'mainnet' | 'shasta' | 'nile' | `custom:${string}`;
+	} | {
+		type: 'monero';
+		/**
+		 * The network alias representing the Monero network to interact with
+		 * Note: Monero has no chain/network ID; its networks are told apart by name (and by address prefix)
+		 */
+		networkAlias: 'mainnet' | 'stagenet';
 	}
 };
 
@@ -85,7 +92,7 @@ export type MobileWalletAccountType = MobileWalletAddressObfuscated['accountType
 type ChainLocationIDType = {
 	[K in 'keeta' | 'evm']: bigint;
 } & {
-	[K in 'solana' | 'bitcoin' | 'tron']: string;
+	[K in 'solana' | 'bitcoin' | 'tron' | 'monero']: string;
 };
 
 export type ChainLocationString<T extends ChainLocationType = ChainLocationType> = {
@@ -118,6 +125,8 @@ export function convertAssetLocationToString(input: AssetLocationLike): AssetLoc
 			return(`chain:bitcoin:${input.chain.magicBytes}`);
 		} else if (input.chain.type === 'tron') {
 			return(`chain:tron:${input.chain.networkAlias}`);
+		} else if (input.chain.type === 'monero') {
+			return(`chain:monero:${input.chain.networkAlias}`);
 		} else {
 			assertNever(input.chain);
 		}
@@ -213,6 +222,16 @@ export function toAssetLocationFromString(input: string): AssetLocation {
 
 					return({
 						type: 'tron',
+						networkAlias: networkAlias
+					});
+				} else if (chainType === 'monero') {
+					const networkAlias = parts[1];
+					if (!isMoneroNetworkAlias(networkAlias)) {
+						throw(new Error(`Invalid Monero network alias in AssetLocation string: ${networkAlias}`));
+					}
+
+					return({
+						type: 'monero',
 						networkAlias: networkAlias
 					});
 				}

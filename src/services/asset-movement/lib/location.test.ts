@@ -9,6 +9,8 @@ test('Asset Location Encoding/Decoding', async function() {
 		'chain:solana:5eykt4UsFv8PxNnGf1x2oBo3qET8C4xQ3d9KZunbVFTL',
 		'chain:bitcoin:0b110907',
 		'chain:tron:mainnet',
+		'chain:monero:mainnet',
+		'chain:monero:stagenet',
 		'bank-account:us'
 	];
 
@@ -32,6 +34,8 @@ test('Asset Location Encoding/Decoding', async function() {
 		'chain:solana:invalid-genesis-hash',
 		'chain:bitcoin:invalid-magic-bytes',
 		'chain:tron:invalid-network-alias',
+		'chain:monero:invalid-network-alias',
+		'chain:monero:testnet',
 		'bank-account',
 		'bank-account:',
 		'bank-account:invalid',
@@ -54,6 +58,8 @@ test('Location Utils', async function() {
 		[ 'chain:solana:5eykt4UsFv8PxNnGf1x2oBo3qET8C4xQ3d9KZunbVFTL', 'solana', true ],
 		[ 'chain:bitcoin:0b110907', 'bitcoin', true ],
 		[ 'chain:tron:mainnet', 'tron', true ],
+		[ 'chain:monero:mainnet', 'monero', true ],
+		[ 'chain:monero:mainnet', 'bitcoin', false ],
 		[ 'bank-account:us', 'keeta', false ],
 		[ 'bank-account:us', undefined, false ]
 	];
