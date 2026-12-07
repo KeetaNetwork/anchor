@@ -445,6 +445,36 @@ describe('Encrypted Container Error Tests', function() {
 			}
 		}
 	});
+
+	test('undecodable DER throws MALFORMED_BASE_FORMAT', async function() {
+		const testData = Buffer.from('Test', 'utf-8');
+		const container = EncryptedContainer.EncryptedContainer.fromPlaintext(testData, [testAccount1]);
+		const encoded = await container.getEncodedBuffer();
+		const truncated = arrayBufferLikeToBuffer(encoded).subarray(0, encoded.byteLength - 8);
+
+		const decoders = [
+			function() {
+				return(EncryptedContainer.EncryptedContainer.fromEncodedBuffer(truncated, null));
+			},
+			function() {
+				return(EncryptedContainer.EncryptedContainer.fromEncryptedBuffer(truncated, [testAccount1]));
+			}
+		];
+
+		for (const decode of decoders) {
+			let caught: unknown;
+			try {
+				decode();
+			} catch (error) {
+				caught = error;
+			}
+
+			expect(EncryptedContainerError.isInstance(caught)).toBe(true);
+			if (EncryptedContainerError.isInstance(caught)) {
+				expect(caught.code).toBe('MALFORMED_BASE_FORMAT');
+			}
+		}
+	});
 });
 
 describe('Encrypted Container Signing Tests', function() {

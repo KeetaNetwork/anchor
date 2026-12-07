@@ -32,8 +32,7 @@ import KeetaAnchorQueueStorageDriverRedis from './drivers/queue_redis.js';
 import KeetaAnchorQueueStorageDriverPostgres from './drivers/queue_postgres.js';
 import KeetaAnchorQueueStorageDriverFirestore from './drivers/queue_firestore.js';
 
-import * as sqlite from 'sqlite';
-import * as sqlite3 from 'sqlite3';
+import { DatabaseSync } from 'node:sqlite';
 import { createClient } from 'redis';
 import type { RedisClientType } from 'redis';
 import * as pg from 'pg';
@@ -149,12 +148,8 @@ const drivers: {
 			const filePath = path.join(os.tmpdir(), `anchor-queue-tests-${RunKey}-${key}.sqlite3.db`);
 
 			const queue = new KeetaAnchorQueueStorageDriverSQLite3({
-				db: async function() {
-					return(await sqlite.open({
-						filename: filePath,
-						driver: sqlite3.Database,
-						mode: sqlite3.OPEN_READWRITE | sqlite3.OPEN_CREATE
-					}));
+				db: function() {
+					return(new DatabaseSync(filePath));
 				},
 				id: key,
 				logger: logger,
@@ -404,6 +399,43 @@ const drivers: {
 		}
 	}
 };
+
+test('SQLite3 driver sets up its schema again after the database was busy', async function() {
+	const filePath = path.join(os.tmpdir(), `anchor-queue-tests-${RunKey}-busy-schema.sqlite3.db`);
+	await using cleanup = new AsyncDisposableStack();
+	cleanup.defer(function() {
+		for (const addFileSuffix of ['', '-shm', '-wal']) {
+			try {
+				fs.unlinkSync(`${filePath}${addFileSuffix}`);
+			} catch {
+				/* Ignore */
+			}
+		}
+	});
+
+	/*
+	 * Another connection holds the write lock on a new database file, so
+	 * the driver's first schema setup fails with SQLITE_BUSY
+	 */
+	const lockHolder = new DatabaseSync(filePath);
+	lockHolder.exec('PRAGMA journal_mode = WAL; BEGIN IMMEDIATE; CREATE TABLE lock_holder (id INTEGER);');
+
+	await using queue = new KeetaAnchorQueueStorageDriverSQLite3({
+		db: function() {
+			return(new DatabaseSync(filePath));
+		},
+		logger: logger
+	});
+
+	const added = queue.add({ key: 'value' });
+	await asleep(500);
+	lockHolder.exec('COMMIT');
+	lockHolder.close();
+
+	const id = await added;
+	const entry = await queue.get(id);
+	expect(entry?.request).toEqual({ key: 'value' });
+}, 30_000);
 
 test('Queue Runner Basic Tests', async function() {
 	type RequestType = {
