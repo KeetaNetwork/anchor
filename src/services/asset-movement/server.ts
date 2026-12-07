@@ -704,14 +704,17 @@ export class KeetaNetAssetMovementAnchorHTTPServer extends KeetaAnchorMetadataSe
 
 			if (this.assetMovement[op] !== undefined) {
 				const computedURL = (new URL(`/api/${op}`, this.url)).toString() + url.slice(op.length);
-				if (this.assetMovement.authenticationRequired) {
-					operations[op] = {
-						url: computedURL,
-						options: { authentication: { method: 'keeta-account', type: 'required' }}
-					};
-				} else {
-					operations[op] = computedURL;
-				}
+				/*
+				 * Without required authentication a call may be anonymous, but
+				 * a call that names an account must be signed. Publishing
+				 * `optional` tells clients before 0.0.113, which sign only for
+				 * `required` or for `optional` with an account, to sign it.
+				 */
+				const type = this.assetMovement.authenticationRequired ? 'required' : 'optional';
+				operations[op] = {
+					url: computedURL,
+					options: { authentication: { method: 'keeta-account', type: type }}
+				};
 			}
 		}
 

@@ -77,8 +77,47 @@ test('Asset Movement Server publishes path-parameter operations with literal pla
 
 	const { operations } = await server.serviceMetadata();
 	for (const endpoint of [ operations.getTransferStatus, operations.executeTransfer ]) {
-		expect(endpoint).toContain('{id}');
-		expect(endpoint).not.toContain('%7B');
+		if (typeof endpoint !== 'object') {
+			throw(new Error('Expected the operation to be published with authentication options'));
+		}
+
+		expect(endpoint.url).toContain('{id}');
+		expect(endpoint.url).not.toContain('%7B');
+	}
+});
+
+test.each([
+	{ authenticationRequired: undefined, type: 'optional' },
+	{ authenticationRequired: false, type: 'optional' },
+	{ authenticationRequired: true, type: 'required' }
+] as const)('Asset Movement Server publishes keeta-account authentication $type when authenticationRequired is $authenticationRequired', async function({ authenticationRequired, type }) {
+	const base = makeServerConfig();
+	const notImplemented = async function(): Promise<never> {
+		throw(new KeetaAnchorUserError('not implemented'));
+	};
+
+	await using server = new KeetaNetAssetMovementAnchorHTTPServer({
+		...base,
+		assetMovement: {
+			...base.assetMovement,
+			...(authenticationRequired !== undefined ? { authenticationRequired } : {}),
+			listTransactions: notImplemented,
+			getTransferStatus: notImplemented,
+			executeTransfer: notImplemented
+		}
+	});
+	await server.start();
+
+	const { operations } = await server.serviceMetadata();
+	const published = [ 'createPersistentForwarding', 'listTransactions', 'getTransferStatus', 'executeTransfer' ] as const;
+	for (const op of published) {
+		const endpoint = operations[op];
+		if (typeof endpoint !== 'object') {
+			throw(new Error(`Expected ${op} to be published with authentication options`));
+		}
+
+		expect(endpoint.url).toContain(`/api/${op}`);
+		expect(endpoint.options?.authentication).toEqual({ method: 'keeta-account', type: type });
 	}
 });
 
