@@ -60,9 +60,11 @@ export type ShieldedPoolOpName = keyof typeof ShieldedPoolOp;
 export type ShieldedPoolSpendOp = 'transfer' | 'withdraw';
 
 /** The pool's two fixed state accounts */
-export const poolIds: { readonly config: Hex; readonly tree: Hex; } = {
+export const poolIds: { readonly config: Hex; readonly tree: Hex; readonly verifier: Hex; } = {
 	config: stateId('keeta-shielded-pool/v1/config').toString('hex'),
-	tree: stateId('keeta-shielded-pool/v1/tree').toString('hex')
+	tree: stateId('keeta-shielded-pool/v1/tree').toString('hex'),
+	/** The verifier contract's account a spend lists (read-only, always empty), so the sequencer stages the verifier's chain with the pool's */
+	verifier: stateId('keeta-shielded-pool/v1/verifier').toString('hex')
 };
 
 // #region Encoding
@@ -263,8 +265,8 @@ export function publicValues(fields: ShieldedPoolSpendFields, id: ShieldedPoolBy
 
 // #region Instructions
 
-/** The state accounts each operation lists, in order. */
-export function poolAccounts(pool: ShieldedPoolAccount, op: ShieldedPoolOpName, nullifiers?: [ShieldedPoolBytes, ShieldedPoolBytes]): ContractAccountMeta[] {
+/** The state accounts each operation lists, in order. A spend lists its nullifiers' accounts, then the verifier's (the pool config's `verifier`). */
+export function poolAccounts(pool: ShieldedPoolAccount, op: ShieldedPoolOpName, nullifiers?: [ShieldedPoolBytes, ShieldedPoolBytes], verifier?: ShieldedPoolAccount): ContractAccountMeta[] {
 	const owner = accountAddress(pool);
 	const config = (writable: boolean): ContractAccountMeta => ({ owner, id: poolIds.config, writable });
 	const tree: ContractAccountMeta = { owner, id: poolIds.tree, writable: true };
@@ -275,14 +277,15 @@ export function poolAccounts(pool: ShieldedPoolAccount, op: ShieldedPoolOpName, 
 			return([config(false), tree]);
 		case 'transfer':
 		case 'withdraw': {
-			if (nullifiers === undefined) {
-				throw(new Error('A spend lists its two nullifiers\' accounts'));
+			if (nullifiers === undefined || verifier === undefined) {
+				throw(new Error('A spend lists its two nullifiers\' accounts and the verifier\'s'));
 			}
 			return([
 				config(false),
 				tree,
 				{ owner, id: digest(nullifiers[0], 'nf0').toString('hex'), writable: true },
-				{ owner, id: digest(nullifiers[1], 'nf1').toString('hex'), writable: true }
+				{ owner, id: digest(nullifiers[1], 'nf1').toString('hex'), writable: true },
+				{ owner: accountAddress(verifier), id: poolIds.verifier, writable: false }
 			]);
 		}
 		case 'setDeposits':
@@ -357,14 +360,14 @@ export function depositCall(input: ShieldedPoolDepositInput): KeetaContractsAnch
 	});
 }
 
-/** A transfer or withdraw: the spend fields, both ciphertexts, then the proof. */
-export function spendInstruction(pool: ShieldedPoolAccount, fields: ShieldedPoolSpendFields, ciphertexts: [ShieldedPoolBytes, ShieldedPoolBytes], proof: Uint8Array): ContractInstruction {
+/** A transfer or withdraw: the spend fields, both ciphertexts, then the proof. `verifier` is the pool config's. */
+export function spendInstruction(pool: ShieldedPoolAccount, fields: ShieldedPoolSpendFields, ciphertexts: [ShieldedPoolBytes, ShieldedPoolBytes], proof: Uint8Array, verifier: ShieldedPoolAccount): ContractInstruction {
 	checkSpendFields(fields);
 	if (proof.length < 1 || proof.length > MAX_PROOF_LENGTH) {
 		throw(new Error(`A proof is 1 to ${MAX_PROOF_LENGTH} bytes, not ${proof.length}`));
 	}
 	const [nf0, nf1] = fields.nullifiers;
-	return(instruction(pool, poolAccounts(pool, fields.op, [nf0, nf1]), Buffer.concat([
+	return(instruction(pool, poolAccounts(pool, fields.op, [nf0, nf1], verifier), Buffer.concat([
 		Buffer.from([ShieldedPoolOp[fields.op]]),
 		digest(fields.root, 'root'),
 		digest(nf0, 'nf0'),
@@ -382,10 +385,10 @@ export function spendInstruction(pool: ShieldedPoolAccount, fields: ShieldedPool
 	])));
 }
 
-/** A spend call, valid until the spend's expiry, for the relayer to sign. */
-export function spendCall(pool: ShieldedPoolAccount, fields: ShieldedPoolSpendFields, ciphertexts: [ShieldedPoolBytes, ShieldedPoolBytes], proof: Uint8Array, gasLimit: bigint = SHIELDED_POOL_GAS_LIMIT.spend): KeetaContractsAnchorCallInput {
+/** A spend call, valid until the spend's expiry, for the relayer to sign. `verifier` is the pool config's. */
+export function spendCall(pool: ShieldedPoolAccount, fields: ShieldedPoolSpendFields, ciphertexts: [ShieldedPoolBytes, ShieldedPoolBytes], proof: Uint8Array, verifier: ShieldedPoolAccount, gasLimit: bigint = SHIELDED_POOL_GAS_LIMIT.spend): KeetaContractsAnchorCallInput {
 	return({
-		instruction: spendInstruction(pool, fields, ciphertexts, proof),
+		instruction: spendInstruction(pool, fields, ciphertexts, proof, verifier),
 		gasLimit,
 		validUntil: new Date(Number(fields.expiryMs))
 	});
