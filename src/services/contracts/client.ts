@@ -75,6 +75,21 @@ export interface KeetaContractsAnchorCallResult {
 	writes: { owner: string; id: Hex; version: bigint; }[];
 }
 
+/** An event a contract reported, as a representative indexed it. */
+export interface KeetaContractsAnchorEvent {
+	/** The same on every representative: handle each event once by it */
+	id: string;
+	/** Where it is on the contract's chain: pass it as `after` to list what follows */
+	position: string;
+	/** The block carrying the call that reported it */
+	block: Hex;
+	operationIndex: number;
+	stapleTime: Date;
+	/** Its `event` attribute, if any */
+	name: string | null;
+	attributes: [key: string, value: string][];
+}
+
 export interface KeetaContractsAnchorDeployInput {
 	/** An sBPF v3 ELF file */
 	code: Uint8Array;
@@ -388,6 +403,27 @@ export class KeetaContractsAnchorClient {
 	async listState(contract: KeetaNetAccount | string, options: { startAfter?: Hex | Buffer; limit?: number; } = {}): Promise<{ id: Hex; version: bigint; data: Buffer; }[]> {
 		const states = await this.client.client.listContractState(address(contract), options);
 		return(states.map((state) => ({ id: state.id.toString('hex'), version: state.version, data: state.data })));
+	}
+
+	/**
+	 * A page of the events on a contract's chain, in the order its calls
+	 * ran, after the position `after` (from the start if absent). Pass the
+	 * returned `after` to read the next page.
+	 */
+	async listEvents(contract: KeetaNetAccount | string, options: { after?: string | null; limit?: number; name?: string; } = {}): Promise<{ events: KeetaContractsAnchorEvent[]; after: string | null; }> {
+		const page = await this.client.client.listContractEvents(address(contract), options);
+		return({
+			events: page.events.map((event) => ({
+				id: event.id,
+				position: event.position,
+				block: event.block.toString().toLowerCase(),
+				operationIndex: event.operationIndex,
+				stapleTime: event.stapleTime,
+				name: event.name,
+				attributes: event.attributes
+			})),
+			after: page.after
+		});
 	}
 
 	/** Every sequencer the resolver knows. */
