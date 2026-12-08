@@ -1,37 +1,18 @@
 import type { KeetaAnchorHTTPServerConfig, Routes } from './http-server/index.js';
-import { parseSignatureFromURL, type HTTPSignedField } from './http-server/common.js';
-import type { SignableAccount, VerifiableAccount } from './utils/signing.js';
-import type { ServiceMetadataEndpoint, SharedAnchorMetadataLegalExtension, SharedAnchorMetadataSignedExtension } from './metadata.types.js';
+import { parseSignatureFromURL } from './http-server/common.js';
+import type { SignableAccount } from './utils/signing.js';
+import type { SharedAnchorMetadataSignedExtension } from './metadata.types.js';
 import { KeetaNetAnchorHTTPServer } from './http-server/index.js';
 import { SignData, VerifySignedData, objectToSignable } from './utils/signing.js';
+import type { SignableServiceMetadata } from './anchor-metadata-signing.js';
+import { extractSignedFields } from './anchor-metadata-signing.js';
 import type { Account, GenericAccount } from '@keetanetwork/keetanet-client/lib/account.js';
 import { KeetaAnchorUserValidationError } from './error.js';
 import Resolver from './resolver.js';
 import { KeetaNet } from '../client/index.js';
 
-/**
- * Namespace tag bound into every service metadata signature.
- */
-export const METADATA_SIGNATURE_NAMESPACE = 'keetanet/anchor/service-metadata/v1';
-
-/**
- * Service metadata shape whose signed fields can be authenticated
- * by {@link KeetaAnchorMetadataServer}.
- */
-export type SignableServiceMetadata = SharedAnchorMetadataLegalExtension & {
-	operations: { [operationName: string]: ServiceMetadataEndpoint | undefined };
-};
-
-/**
- * Canonical fields covered by the metadata signature. `namespace` scopes
- * the signature to this protocol/version.
- */
-export type SignedServiceMetadataFields = {
-	namespace: typeof METADATA_SIGNATURE_NAMESPACE;
-	account: string;
-	operations: SignableServiceMetadata['operations'];
-	legal?: SignableServiceMetadata['legal'];
-};
+export { METADATA_SIGNATURE_NAMESPACE, extractSignedFields, verifyMetadataSignature } from './anchor-metadata-signing.js';
+export type { SignableServiceMetadata, SignedServiceMetadataFields } from './anchor-metadata-signing.js';
 
 export interface KeetaAnchorMetadataServerConfig extends KeetaAnchorHTTPServerConfig {
 	/** Signs the published metadata. Omit for unsigned metadata. */
@@ -49,35 +30,6 @@ export interface KeetaAnchorMetadataServerConfig extends KeetaAnchorHTTPServerCo
 			allowAccount: InstanceType<typeof Account.Set> | ((account: GenericAccount) => Promise<boolean>);
 		}
 	}
-}
-
-/**
- * Extracts the subset of `metadata` that is covered by the signature.
- * `account` is the public-key string of the claimed signer.
- */
-export function extractSignedFields(account: string, metadata: SignableServiceMetadata): SignedServiceMetadataFields {
-	const fields: SignedServiceMetadataFields = {
-		namespace: METADATA_SIGNATURE_NAMESPACE,
-		account: account,
-		operations: metadata.operations
-	};
-	if (metadata.legal !== undefined) {
-		fields.legal = metadata.legal;
-	}
-
-	return(fields);
-}
-
-/**
- * Verifies that `signed` was produced by `account` over the signed
- * fields of `metadata` (see {@link extractSignedFields}).
- */
-export async function verifyMetadataSignature(account: VerifiableAccount, metadata: SignableServiceMetadata, signed: HTTPSignedField): Promise<boolean> {
-	const signedFields = extractSignedFields(account.publicKeyString.get(), metadata);
-	const signable = objectToSignable(signedFields);
-	const verifyOptions = { maxSkewMs: Number.POSITIVE_INFINITY };
-
-	return(await VerifySignedData(account, signable, signed, verifyOptions));
 }
 
 /**
