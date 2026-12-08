@@ -259,6 +259,7 @@ export class KeetaNetContractsAnchorHTTPServer extends KeetaAnchorMetadataServer
 	 */
 	readonly #heldUntil = new Map<string, number>();
 	readonly #queue: Submission[] = [];
+	#feeTurn: Promise<unknown> = Promise.resolve();
 	#pumping: Promise<void> | null = null;
 	/** Contracts known to name this sequencer, as of their latest revision */
 	readonly #sequenced = new Set<string>();
@@ -805,6 +806,16 @@ export class KeetaNetContractsAnchorHTTPServer extends KeetaAnchorMetadataServer
 	 * until they expire, and later calls to those contracts wait for that.
 	 */
 	async #vote(blocks: KeetaNetBlock[], options: { payFees?: boolean; holdsContracts?: boolean; } = {}): Promise<KeetaNetVoteStaple> {
+		if (options.payFees !== true) {
+			return(await this.#voteNow(blocks, options));
+		}
+		// A fee block extends the sequencer's own chain, so staples that may pay fees are voted on one at a time.
+		const turn = this.#feeTurn.then(async () => await this.#voteNow(blocks, options));
+		this.#feeTurn = turn.catch(() => undefined);
+		return(await turn);
+	}
+
+	async #voteNow(blocks: KeetaNetBlock[], options: { payFees?: boolean; holdsContracts?: boolean; }): Promise<KeetaNetVoteStaple> {
 		const client = this.#client.client;
 		const staple = blocks.map((block) => block.hash.toString().slice(0, 12)).join(',');
 		this.logger?.debug('ContractsAnchor', `dry run of ${staple}`);

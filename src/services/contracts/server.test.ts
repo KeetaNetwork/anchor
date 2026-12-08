@@ -73,6 +73,24 @@ contractTest('concurrent callers share one staple, in the order they arrived', a
 	expect((await contracts.getState(contract, stateId('counter'))).data?.readBigUInt64LE()).toBe(3n);
 }, 120_000);
 
+contractTest('when the network charges for votes, concurrent callers\' blocks are made final one at a time, each with its own fee block on the sequencer\'s chain', async () => {
+	await using world = await setup({ batchWindowMs: 200 });
+	const [alice, bob, carol] = [newAccount(), newAccount(), newAccount()];
+	for (const account of [alice, bob, carol, world.sequencer]) {
+		await world.give(account, 1_000n);
+	}
+	const { contracts } = await world.as(alice);
+	const { contract } = await contracts.deploy({ code: program('keeta_probe'), sequencer: world.sequencer });
+	world.fees.enable();
+	const counter = instruction(contract, [{ name: 'counter', writable: true }], probe.increment(0));
+
+	const providers = await Promise.all([alice, bob, carol].map(async (account) => (await world.as(account)).provider));
+	const results = await Promise.allSettled(providers.map(async (provider) => await provider.call({ instruction: counter })));
+
+	expect(results.map((result) => result.status)).toEqual(['fulfilled', 'fulfilled', 'fulfilled']);
+	expect((await contracts.getState(contract, stateId('counter'))).data?.readBigUInt64LE()).toBe(3n);
+}, 120_000);
+
 contractTest('a staple runs the calls of one contract, so the sequencer batches callers of different contracts apart', async () => {
 	await using world = await setup({ batchWindowMs: 200 });
 	const [alice, bob, carol] = [newAccount(), newAccount(), newAccount()];
