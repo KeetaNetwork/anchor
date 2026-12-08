@@ -80,6 +80,7 @@ describe('state ids and accounts', () => {
 	test('the config and tree ids are the SPEC values', () => {
 		expect(poolIds.config).toBe('32917eefba7be65b40d20b8680822f374ba2ad87c9d5be4e394bf7999aaac7c3');
 		expect(poolIds.tree).toBe('881e07afc02c6cfdbe81b501f902686451d6b2a902e5a6d28cfec75dd642277c');
+		expect(poolIds.verifier).toBe('6bf6f67acef317093a0040ce88f902fc3c2a59f18ff5164e4c73fe877aed765a');
 	});
 
 	test('each operation lists its accounts in order', () => {
@@ -89,10 +90,11 @@ describe('state ids and accounts', () => {
 		expect(poolAccounts(pool, 'deposit')).toEqual([config(false), tree]);
 		expect(poolAccounts(pool, 'setDeposits')).toEqual([config(true)]);
 		for (const op of ['transfer', 'withdraw'] as const) {
-			expect(poolAccounts(pool, op, [NF0, NF1])).toEqual([config(false), tree, { owner: pool, id: NF0, writable: true }, { owner: pool, id: NF1, writable: true }]);
+			expect(poolAccounts(pool, op, [NF0, NF1], verifier)).toEqual([config(false), tree, { owner: pool, id: NF0, writable: true }, { owner: pool, id: NF1, writable: true }, { owner: verifier, id: poolIds.verifier, writable: false }]);
 			expect(() => poolAccounts(pool, op)).toThrow();
+			expect(() => poolAccounts(pool, op, [NF0, NF1])).toThrow(/verifier/u);
 		}
-		expect(() => poolAccounts(pool, 'transfer', [NON_CANONICAL, NF1])).toThrow(/canonical/u);
+		expect(() => poolAccounts(pool, 'transfer', [NON_CANONICAL, NF1], verifier)).toThrow(/canonical/u);
 	});
 
 	test('addresses are 34 bytes, zero-padded, and decode back', () => {
@@ -168,18 +170,18 @@ describe('instructions', () => {
 	}
 
 	test('transfer and withdraw follow the spend layout', () => {
-		const transferData = data(spendInstruction(pool, transfer, [CT0, CT1], PROOF));
+		const transferData = data(spendInstruction(pool, transfer, [CT0, CT1], PROOF, verifier));
 		expect(transferData).toEqual(expectedSpend(2, { amount: 0n, recipient: fill(0, 34) }));
-		const withdrawInstruction = spendInstruction(pool, withdraw, [CT0, CT1], PROOF);
+		const withdrawInstruction = spendInstruction(pool, withdraw, [CT0, CT1], PROOF, verifier);
 		expect(data(withdrawInstruction)).toEqual(expectedSpend(3, { amount: 0x0001_0002_0003_0004n, recipient: RECIPIENT_34 }));
-		expect(withdrawInstruction.accounts).toEqual(poolAccounts(pool, 'withdraw', [NF0, NF1]));
+		expect(withdrawInstruction.accounts).toEqual(poolAccounts(pool, 'withdraw', [NF0, NF1], verifier));
 
 		expect(parseInstruction(transferData)).toEqual({ ...transfer, relayer: relayer.publicKeyString.get(), ciphertexts: [CT0, CT1], proof: PROOF });
 		expect(parseInstruction(data(withdrawInstruction))).toEqual({ ...withdraw, recipient: recipient.publicKeyString.get(), relayer: relayer.publicKeyString.get(), ciphertexts: [CT0, CT1], proof: PROOF });
 	});
 
 	test('a spend call is valid until its expiry', () => {
-		const call = spendCall(pool, transfer, [CT0, CT1], PROOF);
+		const call = spendCall(pool, transfer, [CT0, CT1], PROOF, verifier);
 		expect(call.gasLimit).toBe(8_500_000n);
 		expect(call.validUntil?.getTime()).toBe(1_800_000_000_123);
 		expect(call.funds).toBeUndefined();
@@ -187,22 +189,22 @@ describe('instructions', () => {
 
 	test('the largest proof fills the call data exactly', () => {
 		expect(MAX_PROOF_LENGTH).toBe(62_481);
-		expect(data(spendInstruction(pool, transfer, [CT0, CT1], Buffer.alloc(MAX_PROOF_LENGTH))).length).toBe(65_536);
-		expect(() => spendInstruction(pool, transfer, [CT0, CT1], Buffer.alloc(MAX_PROOF_LENGTH + 1))).toThrow(/proof/u);
-		expect(() => spendInstruction(pool, transfer, [CT0, CT1], Buffer.alloc(0))).toThrow(/proof/u);
+		expect(data(spendInstruction(pool, transfer, [CT0, CT1], Buffer.alloc(MAX_PROOF_LENGTH), verifier)).length).toBe(65_536);
+		expect(() => spendInstruction(pool, transfer, [CT0, CT1], Buffer.alloc(MAX_PROOF_LENGTH + 1), verifier)).toThrow(/proof/u);
+		expect(() => spendInstruction(pool, transfer, [CT0, CT1], Buffer.alloc(0), verifier)).toThrow(/proof/u);
 	});
 
 	test('spend field rules are refused before signing', () => {
-		expect(() => spendInstruction(pool, { ...transfer, amount: 1n }, [CT0, CT1], PROOF)).toThrow(/transfer/u);
-		expect(() => spendInstruction(pool, { ...transfer, recipient }, [CT0, CT1], PROOF)).toThrow(/transfer/u);
-		expect(() => spendInstruction(pool, { ...withdraw, amount: 0n }, [CT0, CT1], PROOF)).toThrow(/withdraw/u);
-		expect(() => spendInstruction(pool, { ...withdraw, recipient: null }, [CT0, CT1], PROOF)).toThrow(/withdraw/u);
-		expect(() => spendInstruction(pool, { ...transfer, relayer: null }, [CT0, CT1], PROOF)).toThrow(/relayer/u);
-		expect(() => spendInstruction(pool, { ...transfer, fee: 1n << 64n }, [CT0, CT1], PROOF)).toThrow(/u64/u);
-		expect(() => spendInstruction(pool, { ...transfer, root: NON_CANONICAL }, [CT0, CT1], PROOF)).toThrow(/canonical/u);
-		expect(() => spendInstruction(pool, { ...transfer, commitments: [CM0, NON_CANONICAL] }, [CT0, CT1], PROOF)).toThrow(/canonical/u);
-		expect(() => spendInstruction(pool, transfer, [CT0, CT1.subarray(1)], PROOF)).toThrow(/ct1/u);
-		const noFee = spendInstruction(pool, { ...transfer, fee: 0n, relayer: null }, [CT0, CT1], PROOF);
+		expect(() => spendInstruction(pool, { ...transfer, amount: 1n }, [CT0, CT1], PROOF, verifier)).toThrow(/transfer/u);
+		expect(() => spendInstruction(pool, { ...transfer, recipient }, [CT0, CT1], PROOF, verifier)).toThrow(/transfer/u);
+		expect(() => spendInstruction(pool, { ...withdraw, amount: 0n }, [CT0, CT1], PROOF, verifier)).toThrow(/withdraw/u);
+		expect(() => spendInstruction(pool, { ...withdraw, recipient: null }, [CT0, CT1], PROOF, verifier)).toThrow(/withdraw/u);
+		expect(() => spendInstruction(pool, { ...transfer, relayer: null }, [CT0, CT1], PROOF, verifier)).toThrow(/relayer/u);
+		expect(() => spendInstruction(pool, { ...transfer, fee: 1n << 64n }, [CT0, CT1], PROOF, verifier)).toThrow(/u64/u);
+		expect(() => spendInstruction(pool, { ...transfer, root: NON_CANONICAL }, [CT0, CT1], PROOF, verifier)).toThrow(/canonical/u);
+		expect(() => spendInstruction(pool, { ...transfer, commitments: [CM0, NON_CANONICAL] }, [CT0, CT1], PROOF, verifier)).toThrow(/canonical/u);
+		expect(() => spendInstruction(pool, transfer, [CT0, CT1.subarray(1)], PROOF, verifier)).toThrow(/ct1/u);
+		const noFee = spendInstruction(pool, { ...transfer, fee: 0n, relayer: null }, [CT0, CT1], PROOF, verifier);
 		expect(data(noFee).subarray(211, 245)).toEqual(Buffer.alloc(34));
 	});
 
