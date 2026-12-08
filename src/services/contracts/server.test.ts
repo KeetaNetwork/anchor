@@ -218,6 +218,37 @@ contractTest('a call\'s funds wait in its escrow until the staple that runs it t
 	expect(await world.balance(alice)).toBe(900n);
 }, 120_000);
 
+contractTest('when the network charges for votes, a refund pays them, and the caller\'s next block follows its fee block', async () => {
+	await using world = await setup();
+	const alice = newAccount();
+	await world.give(alice, 1_000n);
+	await world.give(world.sequencer, 1_000n);
+	const { contracts, provider } = await world.as(alice);
+	const { contract } = await contracts.deploy({ code: program('keeta_escrow'), sequencer: provider });
+	const baseToken = world.client.baseToken;
+	const open = instruction(contract, [{ name: 'escrow', writable: true }], escrow.open(newAccount(), newAccount(), BigInt(Date.now() + 3_600_000)));
+	const validUntil = new Date(Date.now() + 2_000);
+	const neverRun = await contracts.callBlock({ instruction: open, funds: [{ token: baseToken, amount: 100n }], validUntil });
+	await world.client.client.transmit([neverRun]);
+	contracts.published(neverRun);
+	const escrowAccount = KeetaNet.lib.Contract.escrowAddress(alice, neverRun.previous, 1);
+
+	world.fees.enable();
+	vi.useFakeTimers({ toFake: ['Date'] });
+	try {
+		vi.setSystemTime(validUntil.valueOf() + KeetaNet.lib.Contract.refundDelayMs + 60_000);
+		await contracts.refund(neverRun, 1);
+	} finally {
+		vi.useRealTimers();
+	}
+	expect(await world.balance(escrowAccount)).toBe(0n);
+	const refunded = await world.balance(alice);
+	expect(refunded > 900n && refunded < 1_000n).toBe(true);
+
+	const counter = await provider.call({ instruction: open, funds: [{ token: baseToken, amount: 100n }] });
+	expect(counter.blocks.length).toBeGreaterThan(0);
+}, 120_000);
+
 contractTest('contracts call each other atomically when they share a sequencer', async () => {
 	await using world = await setup();
 	const alice = newAccount();

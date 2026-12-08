@@ -323,7 +323,13 @@ export class KeetaContractsAnchorClient {
 			network: this.client.network,
 			operations
 		}).seal();
-		await this.client.client.transmit([refund]);
+		// When the network charges for votes, the refund's staple ends with this account's fee block: that is its head.
+		const published = await this.client.client.transmit([refund], this.client.config.generateFeeBlock !== undefined ? { generateFeeBlock: this.client.config.generateFeeBlock } : {});
+		const ours = published.voteStaple.blocks.filter((entry) => entry.account.comparePublicKey(this.account));
+		const head = ours.at(-1);
+		if (head !== undefined) {
+			this.published(head);
+		}
 	}
 
 	/**
