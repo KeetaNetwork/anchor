@@ -30,13 +30,13 @@ async function getErrorClassMapping(): Promise<{ [key: string]: (input: unknown)
 		KeetaAnchorUserError, KeetaAnchorUserValidationError, KeetaAnchorCertificateRequiredError
 	];
 
-	// Dynamically import errors to avoid circular dependencies
+	// Dynamically import errors to avoid circular dependencies. Import the errors.js modules, not common.js, so that bundlers can drop the rest of each common module.
 	const importPromises: { Errors: { [key: string]: DeserializableErrorClass }}[] = await Promise.all([
-		import('../services/kyc/common.js'),
-		import('../services/fx/common.js'),
-		import('../services/asset-movement/common.js'),
-		import('../services/storage/common.js'),
-		import('../services/username/common.js')
+		import('../services/kyc/errors.js'),
+		import('../services/fx/errors.js'),
+		import('../services/asset-movement/errors.js'),
+		import('../services/storage/errors.js'),
+		import('../services/username/errors.js')
 	]);
 
 	for (const module of importPromises) {

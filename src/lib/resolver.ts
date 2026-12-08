@@ -15,9 +15,9 @@ import type { NotificationChannelType, NotificationSubscriptionType, SupportedCh
 import type { ServiceMetadataEndpoint, SharedAnchorCallerCertificateRequirementMetadata, SharedAnchorMetadataLegalExtension, SharedAnchorMetadataSignedExtension } from './metadata.types.js';
 import { SignData, type Signable, type VerifiableAccount } from './utils/signing.js';
 import type { HTTPSignedField } from './http-server/common.js';
-import type { SignableServiceMetadata } from './anchor-metadata-server.js';
+import type { SignableServiceMetadata } from './anchor-metadata-signing.js';
 import { addSignatureToURL, assertHTTPSignedField } from './http-server/common.js';
-import { verifyMetadataSignature } from './anchor-metadata-server.js';
+import { verifyMetadataSignature } from './anchor-metadata-signing.js';
 import { assertServiceMetadata, assertSignableServiceMetadataLegal, assertSignableServiceMetadataOperations, isCurrencySearchCanonical, isCurrencySearchInput, isExternalURL } from './resolver.generated.js';
 
 // eslint-disable-next-line @typescript-eslint/no-unnecessary-type-assertion

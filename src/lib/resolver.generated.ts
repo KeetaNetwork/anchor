@@ -1,6 +1,6 @@
 import { createAssert, createIs } from "typia";
 import type { CurrencySearchCanonical, CurrencySearchInput, ExternalURL, ServiceMetadata, ToJSONValuizable } from "./resolver.js";
-import type { SignableServiceMetadata } from "./anchor-metadata-server.js";
+import type { SignableServiceMetadata } from "./anchor-metadata-signing.js";
 
 export const isCurrencySearchCanonical: (input: unknown) => input is CurrencySearchCanonical = createIs<CurrencySearchCanonical>();
 export const isCurrencySearchInput: (input: unknown) => input is CurrencySearchInput = createIs<CurrencySearchInput>();
