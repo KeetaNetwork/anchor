@@ -1,6 +1,6 @@
 {
 	"name": "@keetanetwork/anchor",
-	"version": "0.1.2",
+	"version": "0.1.3",
 	"description": "Keeta Network Anchor SDK for TypeScript: FX, asset movement, KYC and username clients, plus the server toolkit for building Anchors.",
 	"keywords": [
 		"keeta",
