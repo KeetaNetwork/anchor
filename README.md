@@ -102,12 +102,19 @@ export default {
 	async fetch(request: Request, env: { ANCHOR_SEED: string; }): Promise<Response> {
 		if (server === undefined) {
 			const account = KeetaNet.lib.Account.fromSeed(env.ANCHOR_SEED, 0);
+			const client = KeetaNet.UserClient.fromNetwork('main', account);
+
+			/* Wait in this request until the client has its list of representatives */
+			await client.client.getVersion().catch(function() {
+				/* The update has ended; a later call can try the network again */
+			});
+
 			server = new KeetaNetFXAnchorHTTPServer({
 				url: 'https://fx.example.com',
 				accounts: new KeetaNet.lib.Account.Set([account]),
 				signer: account,
 				quoteSigner: account,
-				client: KeetaNet.UserClient.fromNetwork('main', account),
+				client,
 				fx: { /* currency pairs and getConversionRateAndFee() */ }
 			});
 		}
@@ -119,6 +126,7 @@ export default {
 
 - Set the `url` option to the public URL of the server. The server verifies signed requests against this URL, not against the `Host` header. Without it, `fetch()` rejects.
 - Create the server in the request handler. Cloudflare Workers does not allow I/O, timers or random values at the global scope.
+- On Cloudflare Workers, a pending promise that one request creates never settles in a later request. A new KeetaNet client starts to get its list of representatives, and later calls wait for that promise. Thus wait for `client.client.getVersion()` in the request that creates the client, before other requests use it. If you do not, and the first request ends first, every later network call of the client waits forever.
 - The default queue storage and the default `MemoryReplayGuard` keep their state in memory. A serverless platform runs many instances behind one URL and stops them at any time. Give the server a shared `replayGuard` and shared queue storage. Without them, a client can replay a signed request on another instance, and the server can lose the status of an exchange.
 - If you give queue storage to the FX server, also set `autoRun: true` in `storage`, or run a queue processor. If you do neither, exchanges stay `pending`. With `autoRun`, the server processes the queue in the `createExchange` request, for at most 15 seconds.
 - The Cloudflare Workers Free plan allows 10 ms of CPU time for each request. Signature operations can use more.
