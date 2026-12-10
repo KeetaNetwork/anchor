@@ -9,6 +9,8 @@ import type { KeetaAnchorReplayGuard } from './replay-guard.js';
 import { MemoryReplayGuard } from './replay-guard.js';
 import { RedisReplayGuard } from './replay-guard-redis.js';
 import { PostgresReplayGuard } from './replay-guard-postgres.js';
+import { DurableObjectReplayGuard } from './replay-guard-durable-object.js';
+import { testStorageNamespace } from '../utils/tests/durable-object.js';
 import { getTestingRedisConfig } from '../utils/tests/redis.js';
 import { getTestingPostgresConfig } from '../utils/tests/postgres.js';
 
@@ -95,6 +97,20 @@ async function memoryStore(): Promise<SharedStore> {
 	});
 }
 
+async function durableObjectStore(): Promise<SharedStore> {
+	const namespace = testStorageNamespace();
+	const objectName = randomName();
+
+	return({
+		async newInstance() {
+			return(new DurableObjectReplayGuard({ namespace, objectName }));
+		},
+		async [Symbol.asyncDispose]() {
+			namespace[Symbol.dispose]();
+		}
+	});
+}
+
 async function redisStore(): Promise<SharedStore> {
 	const config = getTestingRedisConfig();
 	if (config === null) {
@@ -166,6 +182,7 @@ async function postgresStore(): Promise<SharedStore> {
 
 const stores: { name: string; skip: boolean; open: () => Promise<SharedStore>; }[] = [
 	{ name: 'Memory', skip: false, open: memoryStore },
+	{ name: 'DurableObject', skip: false, open: durableObjectStore },
 	{ name: 'Redis', skip: getTestingRedisConfig() === null, open: redisStore },
 	{ name: 'Postgres', skip: getTestingPostgresConfig() === null, open: postgresStore }
 ];

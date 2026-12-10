@@ -31,6 +31,8 @@ import KeetaAnchorQueueStorageDriverSQLite3 from './drivers/queue_sqlite3.js';
 import KeetaAnchorQueueStorageDriverRedis from './drivers/queue_redis.js';
 import KeetaAnchorQueueStorageDriverPostgres from './drivers/queue_postgres.js';
 import KeetaAnchorQueueStorageDriverFirestore from './drivers/queue_firestore.js';
+import KeetaAnchorQueueStorageDriverDurableObject from './drivers/queue_durable_object.js';
+import { testStorageNamespace } from '../utils/tests/durable-object.js';
 
 import { DatabaseSync } from 'node:sqlite';
 import { createClient } from 'redis';
@@ -47,6 +49,10 @@ if (DEBUG) {
 const TestingKey = 'bc81abf8-e43b-490b-b486-744fb49a5082';
 
 const RunKey = crypto.randomUUID();
+
+/* One storage Durable Object per backing file, shared by every queue instance on it, as on Cloudflare */
+const durableObjectNamespaces = new Map<string, { namespace: ReturnType<typeof testStorageNamespace>; users: number; }>();
+
 function generateRequestID(): KeetaAnchorQueueRequestID {
 	// eslint-disable-next-line @typescript-eslint/consistent-type-assertions
 	return(crypto.randomUUID() as unknown as KeetaAnchorQueueRequestID);
@@ -165,6 +171,46 @@ const drivers: {
 								fs.unlinkSync(`${filePath}${addFileSuffix}`);
 							} catch {
 								/* Ignore */
+							}
+						}
+					}
+				}
+			});
+		}
+	},
+	'DurableObject': {
+		persistent: true,
+		skip: false,
+		create: async function(key: string, options = { leave: false }) {
+			const filePath = path.join(os.tmpdir(), `anchor-queue-tests-${RunKey}-${key}.durable-object.db`);
+
+			let shared = durableObjectNamespaces.get(filePath);
+			if (shared === undefined) {
+				shared = { namespace: testStorageNamespace(filePath), users: 0 };
+				durableObjectNamespaces.set(filePath, shared);
+			}
+			shared.users++;
+
+			const queue = new KeetaAnchorQueueStorageDriverDurableObject({
+				namespace: shared.namespace,
+				id: key,
+				logger: logger,
+				path: options?.path
+			});
+			return({
+				queue: queue,
+				[Symbol.asyncDispose]: async function() {
+					await queue[Symbol.asyncDispose]();
+					if (shared === undefined || --shared.users > 0) {
+						return;
+					}
+
+					shared.namespace[Symbol.dispose]();
+					durableObjectNamespaces.delete(filePath);
+					if (options?.leave !== true) {
+						for (const entry of fs.readdirSync(os.tmpdir())) {
+							if (entry.startsWith(path.basename(filePath))) {
+								fs.unlinkSync(path.join(os.tmpdir(), entry));
 							}
 						}
 					}
@@ -1757,6 +1803,15 @@ suite('Driver Tests', async function() {
 
 				/* Test that we can add and get an entry */
 				testRunner('Add and Get Entry', async function() {
+					/* The first operation on a new store fails; the store must still work after it */
+					{
+						await using newStore = await driverConfig.create('failed_first_operation');
+						const missingID = generateRequestID();
+						await expect(newStore.queue.setStatus(missingID, 'completed')).rejects.toThrow(`Request with ID ${String(missingID)} not found`);
+						const addedID = await newStore.queue.add({ key: 'after-failure' });
+						expect((await newStore.queue.get(addedID))?.request).toEqual({ key: 'after-failure' });
+					}
+
 					for (const createWithStatus of [undefined, 'pending', 'processing'] as const) {
 						const id = await queue.add({ key: 'test1' }, { status: createWithStatus });
 						expect(id).toBeDefined();
