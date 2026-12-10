@@ -1,4 +1,4 @@
-import * as http from 'http';
+import type * as http from 'http';
 
 import {
 	KeetaAnchorError,
@@ -52,6 +52,88 @@ async function readBody(request: http.IncomingMessage, limit: number): Promise<B
 	const body = Buffer.concat(chunks, size);
 	return(body);
 }
+
+async function readStreamBody(stream: ReadableStream<Uint8Array> | null, limit: number): Promise<Buffer | null> {
+	if (stream === null) {
+		return(Buffer.alloc(0));
+	}
+
+	const chunks: Buffer[] = [];
+	let size = 0;
+	const reader = stream.getReader();
+	for (;;) {
+		const { done, value } = await reader.read();
+		if (done) {
+			break;
+		}
+
+		size += value.byteLength;
+		if (size > limit) {
+			try {
+				await reader.cancel();
+			} catch {
+				/* ignore errors */
+			}
+
+			return(null);
+		}
+
+		chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+	}
+
+	return(Buffer.concat(chunks, size));
+}
+
+function requestProtocol(forwardedProtoHeader: string | string[] | undefined, fallback: string): string {
+	let forwardedProto: string | undefined;
+	if (Array.isArray(forwardedProtoHeader)) {
+		forwardedProto = forwardedProtoHeader[0];
+	} else {
+		forwardedProto = forwardedProtoHeader;
+	}
+	forwardedProto = forwardedProto?.split(',')[0]?.trim();
+
+	if (forwardedProto !== undefined && /^[a-z][a-z0-9+.-]*$/i.test(forwardedProto)) {
+		return(forwardedProto);
+	}
+
+	return(fallback);
+}
+
+function headersToIncomingHTTPHeaders(headers: Headers): http.IncomingHttpHeaders {
+	const retval: http.IncomingHttpHeaders = {};
+	headers.forEach(function(value, name) {
+		if (name !== 'set-cookie') {
+			retval[name] = value;
+		}
+	});
+
+	const setCookie = headers.getSetCookie();
+	if (setCookie.length > 0) {
+		retval['set-cookie'] = setCookie;
+	}
+
+	return(retval);
+}
+
+/* Statuses whose response must not have a body (Fetch standard "null body status") */
+const NULL_BODY_STATUSES = new Set([204, 205, 304]);
+
+type TransportRequest = {
+	method: string;
+	path: string;
+	/* The protocol and host the client used, such as "https://anchor.example" */
+	origin: string;
+	headers: http.IncomingHttpHeaders;
+	readBody: (limit: number) => Promise<Buffer | null>;
+	discardBody: () => void;
+};
+
+type TransportResponse = {
+	statusCode: number;
+	headers: { [headerName: string]: string; };
+	body: string | Buffer;
+};
 
 type RouteHandlerContext = {
 	timing: RequestTiming;
@@ -158,6 +240,8 @@ export abstract class KeetaNetAnchorHTTPServer<ConfigType extends KeetaAnchorHTT
 	readonly acceptLegacyRequestSignatures: boolean;
 	#serverPromise?: Promise<void>;
 	#server?: http.Server;
+	#routes: Promise<RoutesWithConfigs> | undefined;
+	#servingFetch = false;
 	#urlParts: undefined | { hostname?: string; port?: number; protocol?: string; };
 	#url: undefined | string | URL | ((object: this) => string);
 	readonly #config: ConfigType;
@@ -460,12 +544,22 @@ export abstract class KeetaNetAnchorHTTPServer<ConfigType extends KeetaAnchorHTT
 		return(newRoutes);
 	}
 
-	private async main(onSetPort?: (port: number) => void): Promise<void> {
-		this.logger?.debug('KeetaAnchorHTTP.Server', 'Starting HTTP server...');
+	async #getRoutes(): Promise<RoutesWithConfigs> {
+		if (this.#routes === undefined) {
+			const routes = this.#buildRoutes();
+			this.#routes = routes;
+			routes.catch(() => {
+				if (this.#routes === routes) {
+					this.#routes = undefined;
+				}
+			});
+		}
 
-		const port = this.port;
+		return(await this.#routes);
+	}
 
-		const routes = KeetaNetAnchorHTTPServer.addCORS({
+	async #buildRoutes(): Promise<RoutesWithConfigs> {
+		return(KeetaNetAnchorHTTPServer.addCORS({
 			ERROR: async function(_ignore_params, postData) {
 				const errorInfo = AssertHTTPErrorData(postData);
 
@@ -478,29 +572,206 @@ export abstract class KeetaNetAnchorHTTPServer<ConfigType extends KeetaAnchorHTT
 				return(retval);
 			},
 			...(await this.initRoutes(this.#config))
-		});
+		}));
+	}
 
-		const server = new http.Server(async (request, response) => {
+	async #handleRequest(routes: RoutesWithConfigs, request: TransportRequest, timing: RequestTiming): Promise<TransportResponse> {
+		/*
+		 * Normalize the input URL by stripping leading slashes and
+		 * combining it with the base URL to get the full URL for routing.
+		 */
+		const inputURLRaw = normalizeRequestPath(request.path);
+		const inputURLObject = new URL(inputURLRaw, 'http://localhost');
+		const inputURL = inputURLObject.pathname + (function() {
+			if (inputURLObject.search === '') {
+				return('');
+			}
+
+			return('?' + inputURLObject.searchParams.toString());
+		})();
+		const url = new URL(inputURL, request.origin);
+		const method = request.method;
+
+		const plainResponse = function(statusCode: number, body: string): TransportResponse {
+			return({ statusCode, headers: { 'Content-Type': 'text/plain' }, body });
+		};
+
+		/*
+		 * If the request is malformed, reject it immediately
+		 */
+		if (inputURLRaw.at(0) !== '/') {
+			return(plainResponse(400, 'Bad Request'));
+		}
+
+		/*
+		 * Lookup the route based on the request
+		 */
+		const requestedRouteAndParams = KeetaNetAnchorHTTPServer.routeFind(method, url, routes);
+		if (requestedRouteAndParams === null) {
+			return(plainResponse(404, 'Not Found'));
+		}
+
+		/*
+		 * Extract the route handler and the parameters from
+		 * the request
+		 */
+		const { route, params } = requestedRouteAndParams;
+
+		/**
+		 * Attempt to run the route, catch any errors
+		 */
+		let result: Awaited<ReturnType<RouteHandlerMethod>> | undefined = undefined;
+		let generatedResult = false;
+		try {
+			let bodyData: JSONSerializable | Buffer | undefined;
+
+			const shouldCheckBody = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(method);
+
+			if (typeof route === 'function') {
+				throw(new Error('internal error: Route handler missing body type configuration, should have been added in addCORS'));
+			}
+
+			/**
+			 * If POST'ing, PUT'ing, or PATCH'ing, read and parse the request body
+			 */
+			if (shouldCheckBody && route.bodyType !== 'none') {
+				const bodySizeLimit = route.maxBodySize ?? MAX_REQUEST_SIZE;
+
+				// Early rejection based on Content-Length header
+				const contentLength = request.headers['content-length'];
+				let declaredSize = Number.NaN;
+				if (contentLength !== undefined) {
+					declaredSize = Number.parseInt(contentLength, 10);
+				}
+
+				let data: Buffer | null = null;
+				if (Number.isNaN(declaredSize) || declaredSize <= bodySizeLimit) {
+					using bodyTimer = timing.startTime('http-request-body');
+					data = await request.readBody(bodySizeLimit);
+					bodyTimer.end();
+				}
+
+				if (data === null) {
+					request.discardBody();
+
+					return(plainResponse(413, 'Payload Too Large'));
+				}
+
+				if (route.bodyType === 'raw') {
+					bodyData = data;
+				} else if (route.bodyType === 'parsed' && request.headers['content-type'] === 'application/json') {
+					try {
+						// eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
+						bodyData = JSON.parse(data.toString('utf-8'));
+					} catch {
+						throw(new Error('Invalid JSON data'));
+					}
+				} else if (data.length > 0) {
+					throw(new KeetaAnchorUserError('Unsupported content type'));
+				}
+			}
+
+			/**
+			 * Call the route handler
+			 */
+			result = await timing.runTimer('http-handler', async function() {
+				// @ts-ignore
+				return(await route.handler(params, bodyData, request.headers, url, { timing }));
+			});
+
+			generatedResult = true;
+		} catch (err) {
+			let logLevel: Lowercase<LogLevel> = 'error';
+			if (KeetaAnchorError.isInstance(err)) {
+				/*
+				 * We're able to safely cast this here because the cast
+				 * duplicates the logic.
+				 */
+				// eslint-disable-next-line @typescript-eslint/consistent-type-assertions
+				logLevel = err.logLevel.toLowerCase() as Lowercase<typeof err.logLevel>;
+			}
+
+			/**
+			 * If an error occurs, log it and return an error page
+			 */
+			this.logger?.[logLevel]('KeetaAnchorHTTP.Server', err);
+
+			/**
+			 * If it is a user error, provide a user-friendly error page
+			 */
+			const errorHandlerRoute = routes['ERROR'];
+			if (errorHandlerRoute !== undefined) {
+				let errBody;
+				if (KeetaAnchorError.isInstance(err) && err['userError']) {
+					errBody = err.asErrorResponse('application/json');
+				} else {
+					errBody = {
+						error: JSON.stringify({ ok: false, error: 'Internal Server Error' }),
+						statusCode: 500,
+						contentType: 'application/json'
+					};
+				}
+
+				// @ts-ignore
+				result = await errorHandlerRoute.handler(new Map(), errBody, request.headers, url, { timing });
+				generatedResult = true;
+			}
+
+			if (!generatedResult) {
+				/**
+				 * Otherwise provide a generic error page
+				 */
+				return(plainResponse(500, 'Internal Server Error'));
+			}
+		}
+
+		if (result === undefined) {
+			throw(new Error('internal error: No result'));
+		}
+
+		const headers: TransportResponse['headers'] = {};
+		for (const headerKey in result.headers ?? {}) {
+			const headerValue = result.headers?.[headerKey];
+			if (headerValue !== undefined) {
+				headers[headerKey] = headerValue;
+			}
+		}
+		headers['Content-Type'] = result.contentType ?? 'application/json';
+
+		return({
+			statusCode: result.statusCode ?? 200,
+			headers,
+			body: result.output
+		});
+	}
+
+	async #syncLogger(): Promise<void> {
+		if ('sync' in this.logger && typeof this.logger.sync === 'function') {
+			try {
+				await this.logger.sync();
+			} catch {
+				/* ignore errors */
+			}
+		}
+	}
+
+	private async main(onSetPort?: (port: number) => void): Promise<void> {
+		this.logger?.debug('KeetaAnchorHTTP.Server', 'Starting HTTP server...');
+
+		const port = this.port;
+
+		const routes = await this.#getRoutes();
+
+		const { Server } = await import('http');
+		const server = new Server(async (request, response) => {
 			const timing = new KeetaNetLib.RequestTiming();
 			timing.log = this.logger;
 
-			const forwardedProtoHeader = request.headers['x-forwarded-proto'];
-			let forwardedProto: string | undefined;
-			if (Array.isArray(forwardedProtoHeader)) {
-				forwardedProto = forwardedProtoHeader[0];
-			} else {
-				forwardedProto = forwardedProtoHeader;
+			let fallbackProtocol = 'http';
+			if ('encrypted' in request.socket && request.socket.encrypted === true) {
+				fallbackProtocol = 'https';
 			}
-			forwardedProto = forwardedProto?.split(',')[0]?.trim();
-
-			let protocol: string;
-			if (forwardedProto !== undefined && forwardedProto !== '') {
-				protocol = forwardedProto;
-			} else if ('encrypted' in request.socket && request.socket.encrypted === true) {
-				protocol = 'https';
-			} else {
-				protocol = 'http';
-			}
+			const protocol = requestProtocol(request.headers['x-forwarded-proto'], fallbackProtocol);
 
 			/*
 			 * Get the Base URL from the request Host header (if
@@ -508,212 +779,43 @@ export abstract class KeetaNetAnchorHTTPServer<ConfigType extends KeetaAnchorHTT
 			 * to construct the full URL for routing.
 			 */
 			const inputURLBaseRaw = new URL(`${protocol}://${request.headers.host ?? 'localhost'}`);
-			const inputURLBase = inputURLBaseRaw.protocol + '//' + inputURLBaseRaw.host;
 
-			/*
-			 * Normalize the input URL by stripping leading slashes and
-			 * combining it with the base URL to get the full URL for routing.
-			 */
-			const inputURLRaw = normalizeRequestPath(request.url ?? '/');
-			const inputURLObject = new URL(inputURLRaw, 'http://localhost');
-			const inputURL = inputURLObject.pathname + (function() {
-				if (inputURLObject.search === '') {
-					return('');
+			const result = await this.#handleRequest(routes, {
+				method: request.method ?? 'GET',
+				path: request.url ?? '/',
+				origin: inputURLBaseRaw.protocol + '//' + inputURLBaseRaw.host,
+				headers: request.headers,
+				readBody: async function(limit) {
+					return(await readBody(request, limit));
+				},
+				discardBody: function() {
+					request.resume();
 				}
-
-				return('?' + inputURLObject.searchParams.toString());
-			})();
-			const url = new URL(inputURL, inputURLBase);
-			const method = request.method ?? 'GET';
+			}, timing);
 
 			/*
 			 * Finalize the response by adding the Server-Timing
 			 * header, **writing the output**, syncing the logger and
 			 * ending the response.
 			 */
-			const responseFinalize = async (output: string | Buffer) => {
-				const serverTiming = timing.toServerTimingHeader();
-				if (serverTiming !== '') {
-					response.setHeader('Server-Timing', serverTiming);
-				}
-
-				response.write(output);
-
-				if ('sync' in this.logger && typeof this.logger.sync === 'function') {
-					try {
-						await this.logger.sync();
-					} catch {
-						/* ignore errors */
-					}
-				}
-
-				response.end();
-			};
-
-			/*
-			 * If the request is malformed, reject it immediately
-			 */
-			if (inputURLRaw.at(0) !== '/') {
-				response.statusCode = 400;
-				response.setHeader('Content-Type', 'text/plain');
-				await responseFinalize('Bad Request');
-				return;
-			}
-
-			/*
-			 * Lookup the route based on the request
-			 */
-			const requestedRouteAndParams = KeetaNetAnchorHTTPServer.routeFind(method, url, routes);
-			if (requestedRouteAndParams === null) {
-				response.statusCode = 404;
-				response.setHeader('Content-Type', 'text/plain');
-				await responseFinalize('Not Found');
-				return;
-			}
-
-			/*
-			 * Extract the route handler and the parameters from
-			 * the request
-			 */
-			const { route, params } = requestedRouteAndParams;
-
-			/**
-			 * Attempt to run the route, catch any errors
-			 */
-			let result: Awaited<ReturnType<RouteHandlerMethod>> | undefined = undefined;
-			let generatedResult = false;
-			try {
-				if (!request.method) {
-					throw(new Error('internal error: No request method'));
-				}
-
-				let bodyData: JSONSerializable | Buffer | undefined;
-
-				const shouldCheckBody = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(request.method);
-
-				if (typeof route === 'function') {
-					throw(new Error('internal error: Route handler missing body type configuration, should have been added in addCORS'));
-				}
-
-				/**
-				 * If POST'ing, PUT'ing, or PATCH'ing, read and parse the request body
-				 */
-				if (shouldCheckBody && route.bodyType !== 'none') {
-					const bodySizeLimit = route.maxBodySize ?? MAX_REQUEST_SIZE;
-
-					// Early rejection based on Content-Length header
-					const contentLength = request.headers['content-length'];
-					let declaredSize = Number.NaN;
-					if (contentLength !== undefined) {
-						declaredSize = Number.parseInt(contentLength, 10);
-					}
-
-					let data: Buffer | null = null;
-					if (Number.isNaN(declaredSize) || declaredSize <= bodySizeLimit) {
-						using bodyTimer = timing.startTime('http-request-body');
-						data = await readBody(request, bodySizeLimit);
-						bodyTimer.end();
-					}
-
-					if (data === null) {
-						request.resume();
-
-						response.statusCode = 413;
-						response.setHeader('Content-Type', 'text/plain');
-						await responseFinalize('Payload Too Large');
-
-						return;
-					}
-
-					if (route.bodyType === 'raw') {
-						bodyData = data;
-					} else if (route.bodyType === 'parsed' && request.headers['content-type'] === 'application/json') {
-						try {
-							// eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
-							bodyData = JSON.parse(data.toString('utf-8'));
-						} catch {
-							throw(new Error('Invalid JSON data'));
-						}
-					} else if (data.length > 0) {
-						throw(new KeetaAnchorUserError('Unsupported content type'));
-					}
-				}
-
-				/**
-				 * Call the route handler
-				 */
-				result = await timing.runTimer('http-handler', async function() {
-					// @ts-ignore
-					return(await route.handler(params, bodyData, request.headers, url, { timing }));
-				});
-
-				generatedResult = true;
-			} catch (err) {
-				let logLevel: Lowercase<LogLevel> = 'error';
-				if (KeetaAnchorError.isInstance(err)) {
-					/*
-					 * We're able to safely cast this here because the cast
-					 * duplicates the logic.
-					 */
-					// eslint-disable-next-line @typescript-eslint/consistent-type-assertions
-					logLevel = err.logLevel.toLowerCase() as Lowercase<typeof err.logLevel>;
-				}
-
-				/**
-				 * If an error occurs, log it and return an error page
-				 */
-				this.logger?.[logLevel]('KeetaAnchorHTTP.Server', err);
-
-				/**
-				 * If it is a user error, provide a user-friendly error page
-				 */
-				const errorHandlerRoute = routes['ERROR'];
-				if (errorHandlerRoute !== undefined) {
-					let errBody;
-					if (KeetaAnchorError.isInstance(err) && err['userError']) {
-						errBody = err.asErrorResponse('application/json');
-					} else {
-						errBody = {
-							error: JSON.stringify({ ok: false, error: 'Internal Server Error' }),
-							statusCode: 500,
-							contentType: 'application/json'
-						};
-					}
-
-					// @ts-ignore
-					result = await errorHandlerRoute.handler(new Map(), errBody, request.headers, url, { timing });
-					generatedResult = true;
-				}
-
-				if (!generatedResult) {
-					/**
-					 * Otherwise provide a generic error page
-					 */
-					response.statusCode = 500;
-					response.setHeader('Content-Type', 'text/plain');
-					await responseFinalize('Internal Server Error');
-					return;
-				}
-			}
-
-			if (result === undefined) {
-				throw(new Error('internal error: No result'));
-			}
-
-			/**
-			 * Write the response to the client
-			 */
-			response.statusCode = result.statusCode ?? 200;
-
-			for (const headerKey in result.headers ?? {}) {
-				const headerValue = result.headers?.[headerKey];
+			response.statusCode = result.statusCode;
+			for (const headerKey in result.headers) {
+				const headerValue = result.headers[headerKey];
 				if (headerValue !== undefined) {
 					response.setHeader(headerKey, headerValue);
 				}
 			}
 
-			response.setHeader('Content-Type', result.contentType ?? 'application/json');
-			await responseFinalize(result.output);
+			const serverTiming = timing.toServerTimingHeader();
+			if (serverTiming !== '') {
+				response.setHeader('Server-Timing', serverTiming);
+			}
+
+			response.write(result.body);
+
+			await this.#syncLogger();
+
+			response.end();
 		});
 		this.#server = server;
 
@@ -744,6 +846,75 @@ export abstract class KeetaNetAnchorHTTPServer<ConfigType extends KeetaAnchorHTT
 		 * Wait for the server to close
 		 */
 		await waiter;
+	}
+
+	/**
+	 * Serve one request without a listening socket, for a runtime with a
+	 * fetch handler (Cloudflare Workers, Deno, Bun). Needs the `url` option.
+	 */
+	async fetch(request: Request): Promise<Response> {
+		if (this.#server === undefined && this.#url === undefined && this.#urlParts?.hostname === undefined) {
+			throw(new Error('A server that serves requests with fetch() needs the "url" option, with at least a hostname'));
+		}
+
+		this.#servingFetch = true;
+		const routes = await this.#getRoutes();
+
+		const timing = new KeetaNetLib.RequestTiming();
+		timing.log = this.logger;
+
+		const requestURL = new URL(request.url);
+		const headers = headersToIncomingHTTPHeaders(request.headers);
+		const protocol = requestProtocol(headers['x-forwarded-proto'], requestURL.protocol.slice(0, -1));
+
+		const result = await this.#handleRequest(routes, {
+			method: request.method,
+			path: requestURL.pathname + requestURL.search,
+			origin: `${protocol}://${requestURL.host}`,
+			headers,
+			readBody: async function(limit) {
+				return(await readStreamBody(request.body, limit));
+			},
+			discardBody: function() {
+				if (request.body !== null && !request.body.locked) {
+					request.body.cancel().catch(function() {
+						/* ignore errors */
+					});
+				}
+			}
+		}, timing);
+
+		const responseHeaders = new Headers();
+		for (const headerKey in result.headers) {
+			const headerValue = result.headers[headerKey];
+			if (headerValue !== undefined) {
+				responseHeaders.set(headerKey, headerValue);
+			}
+		}
+
+		const serverTiming = timing.toServerTimingHeader();
+		if (serverTiming !== '') {
+			responseHeaders.set('Server-Timing', serverTiming);
+		}
+
+		await this.#syncLogger();
+
+		if (result.statusCode < 200 || result.statusCode > 599) {
+			this.logger?.error('KeetaAnchorHTTP.Server', `Route returned status ${result.statusCode}, which a fetch() Response cannot carry`);
+
+			return(new Response('Internal Server Error', { status: 500, headers: { 'Content-Type': 'text/plain' }}));
+		}
+
+		let body: string | Uint8Array | null = null;
+		if (request.method !== 'HEAD' && !NULL_BODY_STATUSES.has(result.statusCode)) {
+			if (typeof result.body === 'string') {
+				body = result.body;
+			} else {
+				body = new Uint8Array(result.body.buffer, result.body.byteOffset, result.body.byteLength);
+			}
+		}
+
+		return(new Response(body, { status: result.statusCode, headers: responseHeaders }));
 	}
 
 	/**
@@ -778,6 +949,8 @@ export abstract class KeetaNetAnchorHTTPServer<ConfigType extends KeetaAnchorHTT
 		this.#server?.close();
 		// @ts-ignore
 		this.#server = undefined;
+		this.#routes = undefined;
+		this.#servingFetch = false;
 		await this.wait();
 	}
 
@@ -788,7 +961,8 @@ export abstract class KeetaNetAnchorHTTPServer<ConfigType extends KeetaAnchorHTT
 	 * setting a custom URL.
 	 */
 	get url(): string {
-		if (this.port === 0 || this.#server === undefined) {
+		const servedByFetch = this.#server === undefined && this.#servingFetch;
+		if (!servedByFetch && (this.port === 0 || this.#server === undefined)) {
 			throw(new Error('Server not started'));
 		}
 
@@ -814,7 +988,10 @@ export abstract class KeetaNetAnchorHTTPServer<ConfigType extends KeetaAnchorHTT
 		}
 
 		const urlObj = new URL('http://localhost');
-		urlObj.port = String(this.#urlParts?.port ?? this.port);
+		const port = this.#urlParts?.port ?? (servedByFetch ? undefined : this.port);
+		if (port !== undefined) {
+			urlObj.port = String(port);
+		}
 		urlObj.hostname = this.#urlParts?.hostname ?? 'localhost';
 		urlObj.protocol = this.#urlParts?.protocol ?? 'http:';
 		urlObj.pathname = '/';
