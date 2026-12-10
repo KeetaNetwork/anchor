@@ -1803,6 +1803,15 @@ suite('Driver Tests', async function() {
 
 				/* Test that we can add and get an entry */
 				testRunner('Add and Get Entry', async function() {
+					/* The first operation on a new store fails; the store must still work after it */
+					{
+						await using newStore = await driverConfig.create('failed_first_operation');
+						const missingID = generateRequestID();
+						await expect(newStore.queue.setStatus(missingID, 'completed')).rejects.toThrow(`Request with ID ${String(missingID)} not found`);
+						const addedID = await newStore.queue.add({ key: 'after-failure' });
+						expect((await newStore.queue.get(addedID))?.request).toEqual({ key: 'after-failure' });
+					}
+
 					for (const createWithStatus of [undefined, 'pending', 'processing'] as const) {
 						const id = await queue.add({ key: 'test1' }, { status: createWithStatus });
 						expect(id).toBeDefined();
