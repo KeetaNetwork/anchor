@@ -100,6 +100,18 @@ function requestProtocol(forwardedProtoHeader: string | string[] | undefined, fa
 	return(fallback);
 }
 
+/* The origin from the protocol and the Host header, or null if they cannot make a URL */
+function requestOrigin(protocol: string, hostHeader: string | undefined): string | null {
+	let base: URL;
+	try {
+		base = new URL(`${protocol}://${hostHeader ?? 'localhost'}`);
+	} catch {
+		return(null);
+	}
+
+	return(`${base.protocol}//${base.host}`);
+}
+
 function headersToIncomingHTTPHeaders(headers: Headers): http.IncomingHttpHeaders {
 	const retval: http.IncomingHttpHeaders = {};
 	headers.forEach(function(value, name) {
@@ -778,12 +790,18 @@ export abstract class KeetaNetAnchorHTTPServer<ConfigType extends KeetaAnchorHTT
 			 * available) or default to localhost. This is used
 			 * to construct the full URL for routing.
 			 */
-			const inputURLBaseRaw = new URL(`${protocol}://${request.headers.host ?? 'localhost'}`);
+			const origin = requestOrigin(protocol, request.headers.host);
+			if (origin === null) {
+				response.statusCode = 400;
+				response.setHeader('Content-Type', 'text/plain');
+				response.end('Bad Request');
+				return;
+			}
 
 			const result = await this.#handleRequest(routes, {
 				method: request.method ?? 'GET',
 				path: request.url ?? '/',
-				origin: inputURLBaseRaw.protocol + '//' + inputURLBaseRaw.host,
+				origin,
 				headers: request.headers,
 				readBody: async function(limit) {
 					return(await readBody(request, limit));
@@ -811,7 +829,9 @@ export abstract class KeetaNetAnchorHTTPServer<ConfigType extends KeetaAnchorHTT
 				response.setHeader('Server-Timing', serverTiming);
 			}
 
-			response.write(result.body);
+			if (request.method !== 'HEAD' && !NULL_BODY_STATUSES.has(result.statusCode)) {
+				response.write(result.body);
+			}
 
 			await this.#syncLogger();
 
@@ -866,11 +886,15 @@ export abstract class KeetaNetAnchorHTTPServer<ConfigType extends KeetaAnchorHTT
 		const requestURL = new URL(request.url);
 		const headers = headersToIncomingHTTPHeaders(request.headers);
 		const protocol = requestProtocol(headers['x-forwarded-proto'], requestURL.protocol.slice(0, -1));
+		const origin = requestOrigin(protocol, requestURL.host);
+		if (origin === null) {
+			return(new Response('Bad Request', { status: 400, headers: { 'Content-Type': 'text/plain' }}));
+		}
 
 		const result = await this.#handleRequest(routes, {
 			method: request.method,
 			path: requestURL.pathname + requestURL.search,
-			origin: `${protocol}://${requestURL.host}`,
+			origin,
 			headers,
 			readBody: async function(limit) {
 				return(await readStreamBody(request.body, limit));

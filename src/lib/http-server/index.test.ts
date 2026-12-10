@@ -20,7 +20,25 @@ function sendWithFetchHandler(server: { fetch(request: Request): Promise<Respons
 	});
 }
 
-async function testHTTPRequest(serverURL: string, path: string, method: 'GET' | 'POST' | 'OPTIONS', body?: string, send: SendRequest = fetch): Promise<{ code: number; body: unknown }> {
+/* node:http keeps what the server sends, where fetch() drops the body of a null body status and cannot set Host */
+async function nodeHTTPRequest(url: URL, headers: http.OutgoingHttpHeaders = {}): Promise<{ status: number | undefined; body: string; }> {
+	return(await new Promise(function(resolve, reject) {
+		const request = http.request(url, { headers }, function(response) {
+			let body = '';
+			response.setEncoding('utf8');
+			response.on('data', function(chunk: string) {
+				body += chunk;
+			});
+			response.on('end', function() {
+				resolve({ status: response.statusCode, body });
+			});
+		});
+		request.on('error', reject);
+		request.end();
+	}));
+}
+
+async function testHTTPRequest(serverURL: string, path: string, method: 'GET' | 'POST' | 'OPTIONS' | 'HEAD', body?: string, send: SendRequest = fetch): Promise<{ code: number; body: unknown }> {
 	const fullURL = new URL(path, serverURL);
 
 	const options: RequestInit = {
@@ -41,7 +59,9 @@ async function testHTTPRequest(serverURL: string, path: string, method: 'GET' | 
 	const response = await send(fullURL, options);
 
 	let responseBody: unknown;
-	if (response.headers.get('Content-Type')?.includes('application/json')) {
+	if (method === 'HEAD' || [204, 205, 304].includes(response.status)) {
+		responseBody = await response.text();
+	} else if (response.headers.get('Content-Type')?.includes('application/json')) {
 		responseBody = await response.json();
 	} else if (response.headers.get('Content-Type')?.includes('application/octet-stream')) {
 		responseBody = await response.arrayBuffer();
@@ -106,6 +126,18 @@ test('Basic Functionality', async function() {
 
 				routes['GET /api/internal-server-error'] = async function() {
 					throw(new Error(`Internal error ${crypto.randomUUID()}`));
+				};
+
+				routes['HEAD /api/1'] = async function() {
+					return({ output: JSON.stringify({ message: 'HEAD /api/1 has no body' }), statusCode: 200 });
+				};
+
+				routes['GET /api/reset-content'] = async function() {
+					return({ output: 'a body that the server drops', statusCode: 205 });
+				};
+
+				routes['GET /api/not-modified'] = async function() {
+					return({ output: 'a body that the server drops', statusCode: 304 });
 				};
 
 				routes['GET /api/user-error'] = async function() {
@@ -257,6 +289,21 @@ test('Basic Functionality', async function() {
 			method: 'OPTIONS',
 			path: '/api/1',
 			statusCode: 204,
+			responseMatch: ''
+		}, {
+			method: 'HEAD',
+			path: '/api/1',
+			statusCode: 200,
+			responseMatch: ''
+		}, {
+			method: 'GET',
+			path: '/api/reset-content',
+			statusCode: 205,
+			responseMatch: ''
+		}, {
+			method: 'GET',
+			path: '/api/not-modified',
+			statusCode: 304,
 			responseMatch: ''
 		}, {
 			method: 'GET',
@@ -415,6 +462,8 @@ test('Basic Functionality', async function() {
 			}
 		}
 
+		expect(await nodeHTTPRequest(new URL('/api/reset-content', server.url))).toEqual({ status: 205, body: '' });
+
 		/*
 		 * Ensure we can update the URL
 		 */
@@ -506,7 +555,8 @@ test('Basic Functionality', async function() {
 				protected async initRoutes(_ignore_config: ConfigWithAttr): Promise<HTTPServer.Routes> {
 					return({
 						'GET /api/url': async () => ({ output: JSON.stringify({ url: this.url }) }),
-						'GET /api/early-hints': async () => ({ output: '', statusCode: 103 })
+						'GET /api/early-hints': async () => ({ output: '', statusCode: 103 }),
+						'GET /api/beyond-range': async () => ({ output: '', statusCode: 600 })
 					});
 				}
 			}
@@ -515,6 +565,7 @@ test('Basic Functionality', async function() {
 			expect(await testHTTPRequest('https://anchor.example', '/api/url', 'GET', undefined, sendWithFetchHandler(fetchOnlyServer))).toEqual({ code: 200, body: { url: 'https://anchor.example/' }});
 			expect(await testHTTPRequest('https://anchor.example', '/api/missing', 'GET', undefined, sendWithFetchHandler(fetchOnlyServer))).toEqual({ code: 404, body: 'Not Found' });
 			expect(await testHTTPRequest('https://anchor.example', '/api/early-hints', 'GET', undefined, sendWithFetchHandler(fetchOnlyServer))).toEqual({ code: 500, body: 'Internal Server Error' });
+			expect(await testHTTPRequest('https://anchor.example', '/api/beyond-range', 'GET', undefined, sendWithFetchHandler(fetchOnlyServer))).toEqual({ code: 500, body: 'Internal Server Error' });
 
 			const hostnameServer = new EmptyServer({ url: { hostname: 'anchor.example', protocol: 'https:' }, attr: 'test' });
 			expect(await testHTTPRequest('https://anchor.example', '/api/url', 'GET', undefined, sendWithFetchHandler(hostnameServer))).toEqual({ code: 200, body: { url: 'https://anchor.example/' }});
@@ -588,7 +639,7 @@ test('Wildcard specificity: most specific route wins regardless of definition or
 	await server.stop();
 }, 30000);
 
-test('Request protocol: honors X-Forwarded-Proto, defaults to http', async function() {
+test('Request origin: honors X-Forwarded-Proto, defaults to http, and refuses a protocol and Host that cannot make a URL', async function() {
 	await using server = new (class extends HTTPServer.KeetaNetAnchorHTTPServer<HTTPServer.KeetaAnchorHTTPServerConfig> {
 		protected async initRoutes(): Promise<HTTPServer.Routes> {
 			const routes: HTTPServer.Routes = {};
@@ -631,6 +682,16 @@ test('Request protocol: honors X-Forwarded-Proto, defaults to http', async funct
 		const fetchHandlerResponse = await server.fetch(new Request('http://anchor.example/protocol', { headers }));
 		expect(await fetchHandlerResponse.json()).toMatchObject({ protocol: testCase.expected });
 	}
+
+	expect(await nodeHTTPRequest(new URL('/protocol', server.url), { 'Host': 'a b' })).toEqual({ status: 400, body: 'Bad Request' });
+
+	/* A forwarded protocol that cannot have a port does not make a URL with the port of the Host */
+	const invalidOriginResponse = await server.fetch(new Request('http://anchor.example:8443/protocol', { headers: { 'X-Forwarded-Proto': 'file' }}));
+	expect({ status: invalidOriginResponse.status, body: await invalidOriginResponse.text() }).toEqual({ status: 400, body: 'Bad Request' });
+
+	/* The server still answers after the invalid request */
+	const afterInvalidHost = await fetch(new URL('/protocol', server.url));
+	expect(await afterInvalidHost.json()).toEqual({ protocol: 'http:' });
 
 	await server.stop();
 }, 30000);
