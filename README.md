@@ -86,6 +86,42 @@ See [Anchor Server](https://docs.keeta.com/anchors/overview/anchor-server) and t
 [`@keetanetwork/demo-fx-anchor`](https://github.com/KeetaNetwork/demo-fx-anchor)
 is a complete, deployable FX Anchor built on this package.
 
+### Serverless runtimes (Cloudflare Workers, Deno, Bun)
+
+`start()` listens on a port with the Node.js `http` module. A server can also serve requests with `fetch(request)`, which takes a Fetch API `Request` and returns a `Response` with no socket. Use it as the request handler of Cloudflare Workers, Deno or Bun. On Cloudflare Workers, the `nodejs_compat` flag is not necessary.
+
+This example is a Cloudflare Worker. It reads the seed from the Worker environment (`env`). Deno and Bun do not give `env` to the handler, so read the seed from `Deno.env` or `process.env` there.
+
+```ts
+import * as KeetaNet from '@keetanetwork/keetanet-client';
+import { KeetaNetFXAnchorHTTPServer } from '@keetanetwork/anchor/services/fx/server.js';
+
+let server: KeetaNetFXAnchorHTTPServer | undefined;
+
+export default {
+	async fetch(request: Request, env: { ANCHOR_SEED: string; }): Promise<Response> {
+		if (server === undefined) {
+			const account = KeetaNet.lib.Account.fromSeed(env.ANCHOR_SEED, 0);
+			server = new KeetaNetFXAnchorHTTPServer({
+				url: 'https://fx.example.com',
+				account,
+				signer: account,
+				quoteSigner: account,
+				client: KeetaNet.UserClient.fromNetwork('main', account),
+				fx: { /* currency pairs and getConversionRateAndFee() */ }
+			});
+		}
+
+		return(await server.fetch(request));
+	}
+};
+```
+
+- Set the `url` option to the public URL of the server. The server verifies signed requests against this URL, not against the `Host` header. Without it, `fetch()` rejects.
+- Create the server in the request handler. Cloudflare Workers does not allow I/O, timers or random values at the global scope.
+- The default queue storage and the default `MemoryReplayGuard` keep their state in memory. A serverless platform runs many instances behind one URL and stops them at any time. Give the server a shared `replayGuard` and shared queue storage. Without them, a client can replay a signed request on another instance, and the server can lose the status of an exchange.
+- The Cloudflare Workers Free plan allows 10 ms of CPU time for each request. Signature operations can use more.
+
 ## Documentation
 
 - [Keeta Network developer docs](https://docs.keeta.com/introduction/start-developing)
