@@ -155,12 +155,19 @@ export default {
 	async fetch(request: Request, env: { ANCHOR_SEED: string; ANCHOR_STORAGE: DurableObjectNamespaceLike; }): Promise<Response> {
 		if (server === undefined) {
 			const account = KeetaNet.lib.Account.fromSeed(env.ANCHOR_SEED, 0);
+			const client = KeetaNet.UserClient.fromNetwork('main', account);
+
+			/* Wait in this request until the client has its list of representatives */
+			await client.client.getVersion().catch(function() {
+				/* The update has ended; a later call can try the network again */
+			});
+
 			server = new KeetaNetFXAnchorHTTPServer({
 				url: 'https://fx.example.com',
 				accounts: new KeetaNet.lib.Account.Set([account]),
 				signer: account,
 				quoteSigner: account,
-				client: KeetaNet.UserClient.fromNetwork('main', account),
+				client,
 				replayGuard: new DurableObjectReplayGuard({ namespace: env.ANCHOR_STORAGE }),
 				storage: {
 					queue: new KeetaAnchorQueueStorageDriverDurableObject({ namespace: env.ANCHOR_STORAGE }),
