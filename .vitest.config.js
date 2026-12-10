@@ -29,8 +29,7 @@ export default defineConfig({
 				 * Exclude test files from coverage since they are not
 				 * part of the source code
 				 */
-				'src/**/*.test.ts',
-				'src/**/*.test.*.ts'
+				'src/**/*.test.ts'
 			],
 			enabled: true
 		}
