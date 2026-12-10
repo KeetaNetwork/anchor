@@ -44,9 +44,11 @@ async function freePort(): Promise<number> {
 	}));
 }
 
+const repositoryRoot = path.join(import.meta.dirname, '..', '..', '..');
+
 async function runProcess(command: string, args: string[]): Promise<string> {
 	return(await new Promise(function(resolve, reject) {
-		const child = spawn(command, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+		const child = spawn(command, args, { cwd: repositoryRoot, stdio: ['ignore', 'pipe', 'pipe'] });
 		let stdout = '';
 		let stderr = '';
 		child.stdout.on('data', function(chunk: Uint8Array) {
@@ -66,7 +68,6 @@ async function runProcess(command: string, args: string[]): Promise<string> {
 	}));
 }
 
-/* A separate Node.js process bundles the worker: under coverage instrumentation the typia transform is several times slower */
 async function bundleWorker(outputDirectory: string): Promise<string[]> {
 	const script = `
 		import { rolldown } from 'rolldown';
@@ -116,6 +117,9 @@ const worker :Workerd.Worker = (
 		workerd.stderr.on('data', function(chunk: Uint8Array) {
 			stderr += new TextDecoder().decode(chunk);
 		});
+		workerd.on('error', function(error) {
+			stderr += `${String(error)}\n`;
+		});
 
 		/* Another process can take the port between freePort() and the bind */
 		const deadline = Date.now() + 30_000;
@@ -124,7 +128,7 @@ const worker :Workerd.Worker = (
 				if (stderr.includes('Listening on')) {
 					clearInterval(timer);
 					resolve(true);
-				} else if (workerd.exitCode !== null || stderr.includes('Address already in use') || Date.now() > deadline) {
+				} else if (workerd.exitCode !== null || workerd.pid === undefined || stderr.includes('Address already in use') || Date.now() > deadline) {
 					clearInterval(timer);
 					resolve(false);
 				}
@@ -142,9 +146,10 @@ const worker :Workerd.Worker = (
 	}
 }
 
-test.skipIf(workerdBinary === null)('workerd: the client library and an FX server served by fetch() run without Node.js built-ins', async function() {
+/* CI must run it; elsewhere, a platform without a prebuilt binary skips it */
+test.skipIf(workerdBinary === null && process.env['CI'] !== 'true')('workerd: the client library and an FX server served by fetch() run without Node.js built-ins', async function() {
 	if (workerdBinary === null) {
-		throw(new Error('internal error: workerd binary missing'));
+		throw(new Error('The "workerd" package has no binary for this platform'));
 	}
 
 	await using cleanup = new AsyncDisposableStack();
@@ -161,7 +166,7 @@ test.skipIf(workerdBinary === null)('workerd: the client library and an FX serve
 	});
 
 	const send = async function(pathname: string, init?: RequestInit): Promise<Response> {
-		return(await fetch(new URL(pathname, workerd.baseURL), init));
+		return(await fetch(new URL(pathname, workerd.baseURL), { ...init, signal: AbortSignal.timeout(30_000) }));
 	};
 
 	/* Account keys, signatures and encrypted containers work in the worker */

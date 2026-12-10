@@ -25,7 +25,7 @@ function getServer(seed: string): KeetaNetFXAnchorHTTPServer {
 	const accounts = testAccounts(seed);
 	server = new KeetaNetFXAnchorHTTPServer({
 		url: 'https://fx.anchor.example',
-		account: accounts.server,
+		accounts: new KeetaNet.lib.Account.Set([accounts.server]),
 		signer: accounts.server,
 		quoteSigner: accounts.server,
 		client: KeetaNet.UserClient.fromNetwork('test', accounts.server),
