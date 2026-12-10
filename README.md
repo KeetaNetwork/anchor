@@ -88,7 +88,7 @@ is a complete, deployable FX Anchor built on this package.
 
 ### Serverless runtimes (Cloudflare Workers, Deno, Bun)
 
-`start()` listens on a port with the Node.js `http` module. A server can also serve requests with `fetch(request)`, which takes a Fetch API `Request` and returns a `Response` with no socket. Use it as the request handler of Cloudflare Workers, Deno or Bun. On Cloudflare Workers, the `nodejs_compat` flag is not necessary.
+`start()` listens on a port with the Node.js `http` module. A server can also serve requests with `fetch(request)`, which takes a Fetch API `Request` and returns a `Response` with no socket. Use it as the request handler of Cloudflare Workers, Deno or Bun.
 
 This example is a Cloudflare Worker. It reads the seed from the Worker environment (`env`). Deno and Bun do not give `env` to the handler, so read the seed from `Deno.env` or `process.env` there.
 

@@ -48,7 +48,6 @@ export default {
 		'autorun',
 		'backoff',
 		'BYTEA',
-		'capnp',
 		'certutil',
 		'ciphertext',
 		'cjson',
