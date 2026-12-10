@@ -123,6 +123,66 @@ export default {
 - If you give queue storage to the FX server, also set `autoRun: true` in `storage`, or run a queue processor. If you do neither, exchanges stay `pending`. With `autoRun`, the server processes the queue in the `createExchange` request, for at most 15 seconds.
 - The Cloudflare Workers Free plan allows 10 ms of CPU time for each request. Signature operations can use more.
 
+#### Shared state on Cloudflare Workers
+
+`KeetaAnchorStorageDurableObject` is a Durable Object that keeps queue entries and replay guard claims in its SQLite storage. All Worker instances send their operations to the same object, and the object does each operation in one transaction. Use it with these classes:
+
+- `KeetaAnchorQueueStorageDriverDurableObject` is the queue storage. It claims the next entry atomically, so two instances do not process the same entry.
+- `DurableObjectReplayGuard` is the replay guard. It accepts a key one time until the claim expires, and it deletes expired claims.
+
+Export the Durable Object class from the Worker, and give the binding to both classes:
+
+```ts
+import * as KeetaNet from '@keetanetwork/keetanet-client';
+import { KeetaNetFXAnchorHTTPServer } from '@keetanetwork/anchor/services/fx/server.js';
+import type { DurableObjectNamespaceLike } from '@keetanetwork/anchor/lib/cloudflare/durable-object.js';
+import KeetaAnchorQueueStorageDriverDurableObject from '@keetanetwork/anchor/lib/queue/drivers/queue_durable_object.js';
+import { DurableObjectReplayGuard } from '@keetanetwork/anchor/lib/http-server/replay-guard-durable-object.js';
+
+export { KeetaAnchorStorageDurableObject } from '@keetanetwork/anchor/lib/cloudflare/durable-object.js';
+
+let server: KeetaNetFXAnchorHTTPServer | undefined;
+
+export default {
+	async fetch(request: Request, env: { ANCHOR_SEED: string; ANCHOR_STORAGE: DurableObjectNamespaceLike; }): Promise<Response> {
+		if (server === undefined) {
+			const account = KeetaNet.lib.Account.fromSeed(env.ANCHOR_SEED, 0);
+			server = new KeetaNetFXAnchorHTTPServer({
+				url: 'https://fx.example.com',
+				accounts: new KeetaNet.lib.Account.Set([account]),
+				signer: account,
+				quoteSigner: account,
+				client: KeetaNet.UserClient.fromNetwork('main', account),
+				replayGuard: new DurableObjectReplayGuard({ namespace: env.ANCHOR_STORAGE }),
+				storage: {
+					queue: new KeetaAnchorQueueStorageDriverDurableObject({ namespace: env.ANCHOR_STORAGE }),
+					autoRun: true
+				},
+				fx: { /* currency pairs and getConversionRateAndFee() */ }
+			});
+		}
+
+		return(await server.fetch(request));
+	}
+};
+```
+
+Declare the binding and the class in the Wrangler configuration. The Durable Object needs the SQLite storage backend, so put the class in `new_sqlite_classes`:
+
+```jsonc
+{
+	"durable_objects": {
+		"bindings": [{ "name": "ANCHOR_STORAGE", "class_name": "KeetaAnchorStorageDurableObject" }]
+	},
+	"migrations": [{ "tag": "v1", "new_sqlite_classes": ["KeetaAnchorStorageDurableObject"] }]
+}
+```
+
+- By default, both classes use the object with the name `keeta-anchor-storage`. To keep the state of two Anchors apart, give each Anchor a different `objectName`.
+- Each queue `path` (and each partition) has its own entries in the same object.
+- One Durable Object does its operations one after the other, in one location. Requests from far regions get more latency. If one object is a bottleneck, give each service its own `objectName`.
+- A row in the SQLite storage of a Durable Object is at most 2 MB. A queue request or output that is larger fails.
+
 ## Documentation
 
 - [Keeta Network developer docs](https://docs.keeta.com/introduction/start-developing)

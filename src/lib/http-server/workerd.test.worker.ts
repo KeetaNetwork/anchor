@@ -1,8 +1,15 @@
 import * as KeetaNet from '@keetanetwork/keetanet-client';
 import { EncryptedContainer } from '../encrypted-container.js';
 import { KeetaNetFXAnchorHTTPServer } from '../../services/fx/server.js';
+import type { DurableObjectNamespaceLike } from '../cloudflare/durable-object.js';
+import KeetaAnchorQueueStorageDriverDurableObject from '../queue/drivers/queue_durable_object.js';
+import { DurableObjectReplayGuard } from './replay-guard-durable-object.js';
+import { ConvertStringToRequestID } from '../queue/internal.js';
+import { Errors } from '../queue/common.js';
 
-type Env = { SEED: string; };
+export { KeetaAnchorStorageDurableObject } from '../cloudflare/durable-object.js';
+
+type Env = { SEED: string; ANCHOR_STORAGE: DurableObjectNamespaceLike; };
 
 function testAccounts(seed: string) {
 	const { Account } = KeetaNet.lib;
@@ -17,14 +24,16 @@ function testAccounts(seed: string) {
 
 let server: KeetaNetFXAnchorHTTPServer | undefined;
 
-function getServer(seed: string): KeetaNetFXAnchorHTTPServer {
+function getServer(env: Env): KeetaNetFXAnchorHTTPServer {
 	if (server !== undefined) {
 		return(server);
 	}
 
-	const accounts = testAccounts(seed);
+	const accounts = testAccounts(env.SEED);
 	server = new KeetaNetFXAnchorHTTPServer({
 		url: 'https://fx.anchor.example',
+		replayGuard: new DurableObjectReplayGuard({ namespace: env.ANCHOR_STORAGE }),
+		storage: { queue: new KeetaAnchorQueueStorageDriverDurableObject({ namespace: env.ANCHOR_STORAGE }), autoRun: true },
 		accounts: new KeetaNet.lib.Account.Set([accounts.server]),
 		signer: accounts.server,
 		quoteSigner: accounts.server,
@@ -55,12 +64,51 @@ async function clientChecks(seed: string): Promise<Response> {
 	}));
 }
 
+async function storageChecks(env: Env): Promise<Response> {
+	const queue = new KeetaAnchorQueueStorageDriverDurableObject({ namespace: env.ANCHOR_STORAGE, path: ['checks'] });
+	const missingError = await queue.setStatus(ConvertStringToRequestID('missing'), 'completed').then(function() {
+		return(null);
+	}, function(error: unknown) {
+		return(String(error));
+	});
+	const id = await queue.add({ step: 'first' }, { idempotentKeys: new Set([ConvertStringToRequestID('once')]) });
+	let duplicateRefused = false;
+	try {
+		await queue.add({ step: 'second' }, { idempotentKeys: new Set([ConvertStringToRequestID('once')]) });
+	} catch (error) {
+		duplicateRefused = Errors.IdempotentExistsError.isInstance(error);
+	}
+
+	/* Worker IDs are branded numbers */
+	// eslint-disable-next-line @typescript-eslint/consistent-type-assertions
+	const claimed = await queue.claimNext?.('pending', 7 as Parameters<NonNullable<typeof queue.claimNext>>[1]);
+	await queue.setStatus(id, 'completed', { oldStatus: 'processing', output: { done: true }});
+	const entry = await queue.get(id);
+
+	const guard = new DurableObjectReplayGuard({ namespace: env.ANCHOR_STORAGE });
+	const expiresAt = new Date(Date.now() + 60_000);
+
+	return(Response.json({
+		missingError,
+		claimedRequest: claimed?.request,
+		duplicateRefused,
+		status: entry?.status,
+		worker: entry?.worker,
+		output: entry?.output,
+		replay: [await guard.claim('nonce', expiresAt), await guard.claim('nonce', expiresAt)]
+	}));
+}
+
 export default {
 	async fetch(request: Request, env: Env): Promise<Response> {
 		if (new URL(request.url).pathname === '/client-checks') {
 			return(await clientChecks(env.SEED));
 		}
 
-		return(await getServer(env.SEED).fetch(request));
+		if (new URL(request.url).pathname === '/storage-checks') {
+			return(await storageChecks(env));
+		}
+
+		return(await getServer(env).fetch(request));
 	}
 };

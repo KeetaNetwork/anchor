@@ -99,15 +99,19 @@ async function startWorkerd(binary: string, workDirectory: string, moduleNames: 
 	for (let attempt = 1; ; attempt++) {
 		const port = await freePort();
 
+		await fs.mkdir(path.join(workDirectory, 'storage'), { recursive: true });
+
 		/* The compatibility date is before nodejs_compat became the default, so no Node.js built-in is available */
 		await fs.writeFile(path.join(workDirectory, 'config.capnp'), `using Workerd = import "/workerd/workerd.capnp";
 const config :Workerd.Config = (
-	services = [ (name = "main", worker = .worker) ],
+	services = [ (name = "main", worker = .worker), (name = "storage", disk = (path = "${path.join(workDirectory, 'storage')}", writable = true)) ],
 	sockets = [ (name = "http", address = "127.0.0.1:${port}", http = (), service = "main") ]
 );
 const worker :Workerd.Worker = (
 	modules = [ ${moduleNames.map(function(name) { return(`(name = "${name}", esModule = embed "${name}")`); }).join(', ')} ],
-	bindings = [ (name = "SEED", text = "${seed}") ],
+	bindings = [ (name = "SEED", text = "${seed}"), (name = "ANCHOR_STORAGE", durableObjectNamespace = "KeetaAnchorStorageDurableObject") ],
+	durableObjectNamespaces = [ (className = "KeetaAnchorStorageDurableObject", uniqueKey = "anchor-storage", enableSql = true) ],
+	durableObjectStorage = (localDisk = "storage"),
 	compatibilityDate = "2024-09-01"
 );
 `);
@@ -147,7 +151,7 @@ const worker :Workerd.Worker = (
 }
 
 /* CI must run it; elsewhere, a platform without a prebuilt binary skips it */
-test.skipIf(workerdBinary === null && process.env['CI'] !== 'true')('workerd: the client library and an FX server served by fetch() run without Node.js built-ins', async function() {
+test.skipIf(workerdBinary === null && process.env['CI'] !== 'true')('workerd: the client library, an FX server served by fetch() and Durable Object storage run without Node.js built-ins', async function() {
 	if (workerdBinary === null) {
 		throw(new Error('The "workerd" package has no binary for this platform'));
 	}
@@ -201,6 +205,18 @@ test.skipIf(workerdBinary === null && process.env['CI'] !== 'true')('workerd: th
 	const preflight = await send('/api/getEstimate', { method: 'OPTIONS' });
 	expect(preflight.status).toBe(204);
 	expect(preflight.headers.get('Access-Control-Allow-Methods')).toBe('POST, OPTIONS');
+
+	/* Queue entries and replay guard claims live in a Durable Object, on its SQLite storage */
+	const storageChecks = await send('/storage-checks');
+	expect(await storageChecks.json()).toEqual({
+		missingError: 'Error: Request with ID missing not found',
+		claimedRequest: { step: 'first' },
+		duplicateRefused: true,
+		status: 'completed',
+		worker: null,
+		output: { done: true },
+		replay: [true, false]
+	});
 
 	const missing = await send('/api/missing');
 	expect(missing.status).toBe(404);
