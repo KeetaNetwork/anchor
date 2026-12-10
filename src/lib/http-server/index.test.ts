@@ -12,7 +12,33 @@ function hashData(data: Buffer): Buffer {
 	return(hash.digest());
 }
 
-async function testHTTPRequest(serverURL: string, path: string, method: 'GET' | 'POST', body?: string): Promise<{ code: number; body: unknown }> {
+type SendRequest = (url: URL, init: RequestInit) => Promise<Response>;
+
+function sendWithFetchHandler(server: { fetch(request: Request): Promise<Response> }): SendRequest {
+	return(async function(url, init) {
+		return(await server.fetch(new Request(url, init)));
+	});
+}
+
+/* node:http keeps what the server sends, where fetch() drops the body of a null body status and cannot set Host */
+async function nodeHTTPRequest(url: URL, headers: http.OutgoingHttpHeaders = {}): Promise<{ status: number | undefined; body: string; }> {
+	return(await new Promise(function(resolve, reject) {
+		const request = http.request(url, { headers }, function(response) {
+			let body = '';
+			response.setEncoding('utf8');
+			response.on('data', function(chunk: string) {
+				body += chunk;
+			});
+			response.on('end', function() {
+				resolve({ status: response.statusCode, body });
+			});
+		});
+		request.on('error', reject);
+		request.end();
+	}));
+}
+
+async function testHTTPRequest(serverURL: string, path: string, method: 'GET' | 'POST' | 'OPTIONS' | 'HEAD', body?: string, send: SendRequest = fetch): Promise<{ code: number; body: unknown }> {
 	const fullURL = new URL(path, serverURL);
 
 	const options: RequestInit = {
@@ -30,10 +56,12 @@ async function testHTTPRequest(serverURL: string, path: string, method: 'GET' | 
 		options.body = body;
 	}
 
-	const response = await fetch(fullURL, options);
+	const response = await send(fullURL, options);
 
 	let responseBody: unknown;
-	if (response.headers.get('Content-Type')?.includes('application/json')) {
+	if (method === 'HEAD' || [204, 205, 304].includes(response.status)) {
+		responseBody = await response.text();
+	} else if (response.headers.get('Content-Type')?.includes('application/json')) {
 		responseBody = await response.json();
 	} else if (response.headers.get('Content-Type')?.includes('application/octet-stream')) {
 		responseBody = await response.arrayBuffer();
@@ -98,6 +126,18 @@ test('Basic Functionality', async function() {
 
 				routes['GET /api/internal-server-error'] = async function() {
 					throw(new Error(`Internal error ${crypto.randomUUID()}`));
+				};
+
+				routes['HEAD /api/1'] = async function() {
+					return({ output: JSON.stringify({ message: 'HEAD /api/1 has no body' }), statusCode: 200 });
+				};
+
+				routes['GET /api/reset-content'] = async function() {
+					return({ output: 'a body that the server drops', statusCode: 205 });
+				};
+
+				routes['GET /api/not-modified'] = async function() {
+					return({ output: 'a body that the server drops', statusCode: 304 });
 				};
 
 				routes['GET /api/user-error'] = async function() {
@@ -246,6 +286,26 @@ test('Basic Functionality', async function() {
 			path: '/other/does-not-exist',
 			statusCode: 404
 		}, {
+			method: 'OPTIONS',
+			path: '/api/1',
+			statusCode: 204,
+			responseMatch: ''
+		}, {
+			method: 'HEAD',
+			path: '/api/1',
+			statusCode: 200,
+			responseMatch: ''
+		}, {
+			method: 'GET',
+			path: '/api/reset-content',
+			statusCode: 205,
+			responseMatch: ''
+		}, {
+			method: 'GET',
+			path: '/api/not-modified',
+			statusCode: 304,
+			responseMatch: ''
+		}, {
 			method: 'GET',
 			path: '/api/internal-server-error',
 			statusCode: 500,
@@ -369,7 +429,8 @@ test('Basic Functionality', async function() {
 			}
 		}] as const;
 
-		for (const check of checks) {
+		/* Every check runs through the listening socket and through fetch() */
+		for (const check of checks.flatMap(function(entry) { return([{ ...entry, send: fetch }, { ...entry, send: sendWithFetchHandler(server) }]); })) {
 			let body;
 			if ('body' in check) {
 				if (typeof check.body === 'string') {
@@ -379,7 +440,7 @@ test('Basic Functionality', async function() {
 				}
 			}
 
-			const response = await testHTTPRequest(server.url, check.path, check.method, body);
+			const response = await testHTTPRequest(server.url, check.path, check.method, body, check.send);
 
 			if ('statusCode' in check) {
 				expect(response.code).toBe(check.statusCode);
@@ -394,10 +455,14 @@ test('Basic Functionality', async function() {
 				}
 				const responseBuffer = Buffer.from(response.body);
 				expect(responseBuffer.toString('base64')).toEqual(check.responseMatchBinary.toString('base64'));
+			} else if ('responseMatch' in check && typeof check.responseMatch === 'string') {
+				expect(response.body).toBe(check.responseMatch);
 			} else if ('responseMatch' in check) {
 				expect(response.body).toMatchObject(check.responseMatch);
 			}
 		}
+
+		expect(await nodeHTTPRequest(new URL('/api/reset-content', server.url))).toEqual({ status: 205, body: '' });
 
 		/*
 		 * Ensure we can update the URL
@@ -482,6 +547,33 @@ test('Basic Functionality', async function() {
 		}
 
 		/*
+		 * A server that is never started serves fetch() at its
+		 * configured URL, and needs that URL to do so
+		 */
+		{
+			class EmptyServer extends HTTPServer.KeetaNetAnchorHTTPServer<ConfigWithAttr> {
+				protected async initRoutes(_ignore_config: ConfigWithAttr): Promise<HTTPServer.Routes> {
+					return({
+						'GET /api/url': async () => ({ output: JSON.stringify({ url: this.url }) }),
+						'GET /api/early-hints': async () => ({ output: '', statusCode: 103 }),
+						'GET /api/beyond-range': async () => ({ output: '', statusCode: 600 })
+					});
+				}
+			}
+
+			const fetchOnlyServer = new EmptyServer({ url: 'https://anchor.example/some/path', attr: 'test' });
+			expect(await testHTTPRequest('https://anchor.example', '/api/url', 'GET', undefined, sendWithFetchHandler(fetchOnlyServer))).toEqual({ code: 200, body: { url: 'https://anchor.example/' }});
+			expect(await testHTTPRequest('https://anchor.example', '/api/missing', 'GET', undefined, sendWithFetchHandler(fetchOnlyServer))).toEqual({ code: 404, body: 'Not Found' });
+			expect(await testHTTPRequest('https://anchor.example', '/api/early-hints', 'GET', undefined, sendWithFetchHandler(fetchOnlyServer))).toEqual({ code: 500, body: 'Internal Server Error' });
+			expect(await testHTTPRequest('https://anchor.example', '/api/beyond-range', 'GET', undefined, sendWithFetchHandler(fetchOnlyServer))).toEqual({ code: 500, body: 'Internal Server Error' });
+
+			const hostnameServer = new EmptyServer({ url: { hostname: 'anchor.example', protocol: 'https:' }, attr: 'test' });
+			expect(await testHTTPRequest('https://anchor.example', '/api/url', 'GET', undefined, sendWithFetchHandler(hostnameServer))).toEqual({ code: 200, body: { url: 'https://anchor.example/' }});
+
+			await expect(new EmptyServer({ attr: 'test' }).fetch(new Request('https://anchor.example/api/url'))).rejects.toThrow('A server that serves requests with fetch() needs the "url" option, with at least a hostname');
+		}
+
+		/*
 		 * We call stop manually here to verify that it works,
 		 * but if we did not call it, the server would be stopped
 		 * automatically when the test function exits due to the
@@ -547,7 +639,7 @@ test('Wildcard specificity: most specific route wins regardless of definition or
 	await server.stop();
 }, 30000);
 
-test('Request protocol: honors X-Forwarded-Proto, defaults to http', async function() {
+test('Request origin: honors X-Forwarded-Proto, defaults to http, and refuses a protocol and Host that cannot make a URL', async function() {
 	await using server = new (class extends HTTPServer.KeetaNetAnchorHTTPServer<HTTPServer.KeetaAnchorHTTPServerConfig> {
 		protected async initRoutes(): Promise<HTTPServer.Routes> {
 			const routes: HTTPServer.Routes = {};
@@ -569,7 +661,8 @@ test('Request protocol: honors X-Forwarded-Proto, defaults to http', async funct
 		{ header: 'https', expected: 'https:' },
 		{ header: 'http', expected: 'http:' },
 		{ header: 'https, http', expected: 'https:' },
-		{ header: undefined, expected: 'http:' }
+		{ header: undefined, expected: 'http:' },
+		{ header: 'not a scheme', expected: 'http:' }
 	];
 
 	for (const testCase of cases) {
@@ -585,7 +678,20 @@ test('Request protocol: honors X-Forwarded-Proto, defaults to http', async funct
 
 		expect(response.status).toBe(200);
 		expect(await response.json()).toMatchObject({ protocol: testCase.expected });
+
+		const fetchHandlerResponse = await server.fetch(new Request('http://anchor.example/protocol', { headers }));
+		expect(await fetchHandlerResponse.json()).toMatchObject({ protocol: testCase.expected });
 	}
+
+	expect(await nodeHTTPRequest(new URL('/protocol', server.url), { 'Host': 'a b' })).toEqual({ status: 400, body: 'Bad Request' });
+
+	/* A forwarded protocol that cannot have a port does not make a URL with the port of the Host */
+	const invalidOriginResponse = await server.fetch(new Request('http://anchor.example:8443/protocol', { headers: { 'X-Forwarded-Proto': 'file' }}));
+	expect({ status: invalidOriginResponse.status, body: await invalidOriginResponse.text() }).toEqual({ status: 400, body: 'Bad Request' });
+
+	/* The server still answers after the invalid request */
+	const afterInvalidHost = await fetch(new URL('/protocol', server.url));
+	expect(await afterInvalidHost.json()).toEqual({ protocol: 'http:' });
 
 	await server.stop();
 }, 30000);
@@ -941,6 +1047,32 @@ test('body limit: a chunked body over the limit is refused with 413 before the h
 
 	const atLimit = await sendChunked(new URL('/api/upload', server.url), 'PUT', 'application/octet-stream', Array.from({ length: 16 }, function() { return(Buffer.alloc(MAX_BODY / 16)); }));
 	expect(atLimit).toBe(200);
+	expect(handlerCalled).toBe(true);
+
+	/* fetch() reads a streamed body under the same limit */
+	const sendStream = async function(chunks: Buffer[]): Promise<number> {
+		const init: RequestInit & { duplex: 'half' } = {
+			method: 'PUT',
+			headers: { 'Content-Type': 'application/octet-stream' },
+			body: new ReadableStream({
+				start(controller) {
+					for (const chunk of chunks) {
+						controller.enqueue(new Uint8Array(chunk));
+					}
+					controller.close();
+				}
+			}),
+			duplex: 'half'
+		};
+
+		const response = await server.fetch(new Request(new URL('/api/upload', server.url), init));
+		return(response.status);
+	};
+
+	handlerCalled = false;
+	expect(await sendStream([ Buffer.alloc(MAX_BODY - 1), Buffer.alloc(2) ])).toBe(413);
+	expect(handlerCalled).toBe(false);
+	expect(await sendStream([ Buffer.alloc(MAX_BODY / 2), Buffer.alloc(MAX_BODY / 2) ])).toBe(200);
 	expect(handlerCalled).toBe(true);
 }, 30000);
 
