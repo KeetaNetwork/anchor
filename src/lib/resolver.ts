@@ -344,11 +344,17 @@ type ServiceMetadata = {
 				 * in the block carrying the calls: `perCall` for each call
 				 * plus `perGas` for each unit of its gas limit, in atomic
 				 * units of `token`. Absent when it charges nothing.
+				 * `final` is what a block its caller published itself
+				 * pays: the caller paid the network's vote fees for it.
 				 */
 				fee?: {
 					token: string;
 					perCall: string;
 					perGas: string;
+					final?: {
+						perCall: string;
+						perGas: string;
+					};
 				};
 
 				operations: {
