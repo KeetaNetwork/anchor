@@ -5,20 +5,23 @@
  * ```text
  * keeta-contract build [--manifest-path <Cargo.toml>] [--package <name>]... [--out-dir <dir>]
  * keeta-contract deploy <file.so> [--admin <account>]
- * keeta-contract call <instruction-json> [--funds <token>=<amount>,...] [--gas-limit <gas>]
+ * keeta-contract call <instruction-json> [--funds <token>=<amount>,...] [--gas-limit <gas>] [--self-publish]
  * keeta-contract account <contract> <id-hex>
  * keeta-contract accounts <contract> [--start-after <id-hex>] [--limit <n>]
  * keeta-contract info <contract>
  * keeta-contract build --verifiable --package <name> [--source <dir>] [--manifest-path <Cargo.toml>] [--out-dir <dir>]
  * keeta-contract interface --package <name> [--source <dir>] [--manifest-path <Cargo.toml>]
  * keeta-contract verify <contract> --package <name> (--repository <url> --commit <hash> | --source <dir>) [--manifest-path <Cargo.toml>]
- * keeta-contract serve [--port <port>] [--fee-per-call <amount>] [--fee-per-gas <amount>]
+ * keeta-contract serve [--port <port>] [--fee-per-call <amount>] [--fee-per-gas <amount>] [--final-fee-per-call <amount>] [--final-fee-per-gas <amount>]
  * keeta-contract verifier [--port <port>] [--data <dir>] [--allow-local-sources]
  * ```
  *
  * An instruction is JSON: `{ "contract": "keeta_...", "accounts": [{ "owner":
  * "keeta_...", "id": "<64 hex digits>", "writable": true }], "data": "<base64>" }`.
  * `build` runs Anza's `cargo-build-sbf` (`$CARGO_BUILD_SBF`, or on the PATH).
+ * `call --self-publish` publishes the call's block itself, paying the
+ * network's vote fees, and then has the sequencer run it, for its lower
+ * fee for calls already final.
  * Representatives check the code when it is deployed, and run the calls;
  * the sequencer orders them, and is named when the contract is deployed.
  *
@@ -48,7 +51,9 @@
  * per call plus 10^-8 per unit of gas limit by default (in atomic units at
  * 18 decimal places, --fee-per-call 1000000000000000 and --fee-per-gas
  * 10000000000). A call its contract refuses still pays. Pass 0 for both to
- * charge nothing.
+ * charge nothing. A call whose caller published it, and paid its vote
+ * fees, pays --final-fee-per-call and --final-fee-per-gas: by default the
+ * fee per call alone, since the fee per unit of gas pays for the vote fees.
  */
 import { spawn } from 'node:child_process';
 import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
@@ -56,6 +61,7 @@ import { join } from 'node:path';
 import * as KeetaNet from '@keetanetwork/keetanet-client';
 import type { Networks } from '@keetanetwork/keetanet-client/config/index.js';
 import type { ContractInstruction } from './common.js';
+import { feeScheduleOf } from './common.js';
 import type { KeetaContractsAnchorFund } from './client.js';
 import KeetaContractsAnchorClient, { KeetaContractsAnchorProvider } from './client.js';
 import type { CommandRunner, ContractSource } from './verify.js';
@@ -94,9 +100,9 @@ interface Parsed {
 	options: Map<string, string[]>;
 }
 
-const FLAGS = new Set(['manifest-path', 'package', 'out-dir', 'admin', 'funds', 'gas-limit', 'start-after', 'limit', 'port', 'fee-per-call', 'fee-per-gas', 'source', 'repository', 'commit', 'data']);
+const FLAGS = new Set(['manifest-path', 'package', 'out-dir', 'admin', 'funds', 'gas-limit', 'start-after', 'limit', 'port', 'fee-per-call', 'fee-per-gas', 'final-fee-per-call', 'final-fee-per-gas', 'source', 'repository', 'commit', 'data']);
 /** Options that take no value */
-const SWITCHES = new Set(['verifiable', 'allow-local-sources']);
+const SWITCHES = new Set(['verifiable', 'allow-local-sources', 'self-publish']);
 
 function parseArgs(argv: string[]): Parsed {
 	const positional: string[] = [];
@@ -235,16 +241,13 @@ async function providerAt(url: string, contracts: KeetaContractsAnchorClient): P
 		throw(new Error(`No contract sequencer at ${url}`));
 	}
 
-	const fee: unknown = typeof metadata === 'object' && metadata !== null ? Reflect.get(metadata, 'fee') : undefined;
-	const schedule = typeof fee === 'object' && fee !== null && ['token', 'perCall', 'perGas'].every((name) => typeof Reflect.get(fee, name) === 'string')
-		? { token: String(Reflect.get(fee, 'token')), perCall: String(Reflect.get(fee, 'perCall')), perGas: String(Reflect.get(fee, 'perGas')) }
-		: undefined;
+	const fee = feeScheduleOf(typeof metadata === 'object' && metadata !== null ? Reflect.get(metadata, 'fee') : undefined);
 
-	return(new KeetaContractsAnchorProvider(url, { sequencer, fee: schedule, operations: { submit }}, contracts));
+	return(new KeetaContractsAnchorProvider(url, { sequencer, fee, operations: { submit }}, contracts));
 }
 
 /** Run a sequencer for the environment's account until the process is stopped. */
-async function serve(env: { [name: string]: string | undefined; }, port: number | undefined, fee: { perCall: bigint; perGas: bigint; } | undefined, stdout: (text: string) => void): Promise<number> {
+async function serve(env: { [name: string]: string | undefined; }, port: number | undefined, fee: { perCall: bigint; perGas: bigint; final?: { perCall: bigint; perGas: bigint; }; } | undefined, stdout: (text: string) => void): Promise<number> {
 	const seed = env['KEETA_SEED'];
 	if (seed === undefined || seed === '') {
 		throw(new UsageError('set KEETA_SEED to the hex seed of the sequencer account'));
@@ -377,7 +380,7 @@ export async function runContractsCli(argv: string[], deps: ContractsCliDeps = {
 					funds: funds(parsed),
 					...(gasLimit !== undefined ? { gasLimit } : {})
 				};
-				const result = await (await connect()).provider.call(input);
+				const result = await (await connect()).provider.call(input, { publish: option(parsed, 'self-publish') !== undefined ? 'caller' : 'sequencer' });
 				stdout(toJSON({ ...result, returnData: result.returnData.toString('base64') }));
 				return(0);
 			}
@@ -459,7 +462,8 @@ export async function runContractsCli(argv: string[], deps: ContractsCliDeps = {
 				const port = bigintOption(parsed, 'port');
 				const perCall = bigintOption(parsed, 'fee-per-call') ?? DEFAULT_FEE.perCall;
 				const perGas = bigintOption(parsed, 'fee-per-gas') ?? DEFAULT_FEE.perGas;
-				const fee = perCall === 0n && perGas === 0n ? undefined : { perCall, perGas };
+				const final = { perCall: bigintOption(parsed, 'final-fee-per-call') ?? perCall, perGas: bigintOption(parsed, 'final-fee-per-gas') ?? 0n };
+				const fee = perCall === 0n && perGas === 0n && final.perCall === 0n && final.perGas === 0n ? undefined : { perCall, perGas, final };
 				return(await serve(env, port === undefined ? undefined : Number(port), fee, stdout));
 			}
 			case 'info': {

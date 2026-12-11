@@ -9,7 +9,9 @@
  * 1. Publishes the blocks, a staple of their own on the callers' chains:
  *    the calls become final, and nothing runs. A caller that forked its
  *    chain only holds its own. Each call's funds wait in its escrow
- *    account.
+ *    account. A caller may publish its block itself, paying the network's
+ *    vote fees, and submit it once final: the sequencer then only runs its
+ *    calls, for a lower fee, unless they have run already.
  * 2. Runs the calls, before they expire: it gathers the submissions
  *    calling one contract that became final within a short window, and
  *    publishes a staple of its own blocks only: the take of each call's
@@ -200,27 +202,55 @@ export interface KeetaAnchorContractsServerConfig extends KeetaAnchorMetadataSer
 	 * without one. (The sequencer pays the network's vote fees, if any, for
 	 * the call's staple and the deliveries; representatives vote on the
 	 * staples that run calls for nothing.)
+	 *
+	 * `final` is what a block already final when submitted pays: its caller
+	 * published it, and paid the vote fees, so the sequencer only runs its
+	 * calls. By default `perCall` alone, since `perGas` pays for the vote
+	 * fees, which the network prices by the calls' gas limits.
 	 */
-	fee?: { token?: KeetaNetAccount; perCall: bigint; perGas: bigint; };
+	fee?: { token?: KeetaNetAccount; perCall: bigint; perGas: bigint; final?: { perCall: bigint; perGas: bigint; }; };
 	routes?: Routes;
 }
 
-/** A contract call in a submitted block. */
 /** A contract chain's head block: its hash, and its date (the time its contract last saw) */
 interface ChainHead {
 	hash: KeetaNetBlockHash;
 	date: Date;
 }
 
+/** A contract call in a submitted block. */
 interface Call {
 	block: KeetaNetBlock;
 	operationIndex: number;
 	contract: string;
 }
 
+function callKey(call: { block: KeetaNetBlock; operationIndex: number; }): string {
+	return(`${call.block.hash.toString().toLowerCase()}/${call.operationIndex}`);
+}
+
+/**
+ * Where representatives mark that a call has run, so that it runs once: a
+ * state account of its contract's ledger address (the node's
+ * `contractLedgerAddress` and `contractCallRunId`), whose version is 0
+ * until it runs.
+ */
+function runMark(call: Call): { owner: KeetaNetAccount; id: Buffer; } {
+	const hash = KeetaNet.lib.Utils.Hash.Hash;
+	const contract = KeetaNet.lib.Account.fromPublicKeyString(call.contract);
+	const seed = hash(Buffer.concat([Buffer.from('keeta:contract-ledger:'), Buffer.from(contract.publicKeyAndType)]));
+	const owner = KeetaNet.lib.Account.fromSeed(seed, 0, KeetaNet.lib.Account.AccountKeyAlgorithm.STORAGE);
+	const index = Buffer.alloc(4);
+	index.writeUInt32BE(call.operationIndex);
+	const id = Buffer.from(hash(Buffer.concat([Buffer.from('keeta:call:'), Buffer.from(call.block.hash.getBuffer()), index])));
+	return({ owner, id });
+}
+
 /** One submission waiting to be ordered. */
 interface Submission {
 	blocks: KeetaNetBlock[];
+	/** Its blocks not yet final, which the sequencer publishes: none if the callers published them all */
+	unpublished: KeetaNetBlock[];
 	calls: Call[];
 	/** The contract every call calls: a staple runs the calls of one contract */
 	contract: string;
@@ -251,7 +281,7 @@ export class KeetaNetContractsAnchorHTTPServer extends KeetaAnchorMetadataServer
 	readonly #catchUpMs: number;
 	/** The least time a call must have left to run when submitted, in milliseconds */
 	readonly #minValidForMs: number;
-	readonly #fee: { token: KeetaNetAccount; perCall: bigint; perGas: bigint; } | undefined;
+	readonly #fee: { token: KeetaNetAccount; perCall: bigint; perGas: bigint; final: { perCall: bigint; perGas: bigint; }; } | undefined;
 	/**
 	 * Contract chains held by temporary votes for an ordering that did not
 	 * reach quorum (representatives that were unreachable, say), until those
@@ -259,6 +289,8 @@ export class KeetaNetContractsAnchorHTTPServer extends KeetaAnchorMetadataServer
 	 */
 	readonly #heldUntil = new Map<string, number>();
 	readonly #queue: Submission[] = [];
+	/** The calls queued or being run (`callKey`): a call is submitted once */
+	readonly #pending = new Set<string>();
 	#pumping: Promise<void> | null = null;
 	/** Contracts known to name this sequencer, as of their latest revision */
 	readonly #sequenced = new Set<string>();
@@ -283,7 +315,12 @@ export class KeetaNetContractsAnchorHTTPServer extends KeetaAnchorMetadataServer
 		this.#maxQueuedBlocks = config.maxQueuedBlocks ?? DEFAULT_MAX_QUEUED_BLOCKS;
 		this.#catchUpMs = config.catchUpMs ?? DEFAULT_CATCH_UP_MS;
 		this.#minValidForMs = KeetaNet.lib.Block.DATE_TOLERANCE_MS + (config.runAllowanceMs ?? DEFAULT_RUN_ALLOWANCE_MS);
-		this.#fee = config.fee === undefined ? undefined : { ...config.fee, token: config.fee.token ?? config.client.baseToken };
+		this.#fee = config.fee === undefined ? undefined : {
+			token: config.fee.token ?? config.client.baseToken,
+			perCall: config.fee.perCall,
+			perGas: config.fee.perGas,
+			final: config.fee.final ?? { perCall: config.fee.perCall, perGas: 0n }
+		};
 	}
 
 	get #sequencerAddress(): string {
@@ -337,7 +374,8 @@ export class KeetaNetContractsAnchorHTTPServer extends KeetaAnchorMetadataServer
 	/**
 	 * Decode and check submitted blocks, and find their calls. Every block
 	 * calls a contract, and every call the same one: a staple runs the calls
-	 * of one contract.
+	 * of one contract. A block already final was published by its caller:
+	 * its calls are taken if they have not run.
 	 */
 	async #parse(encoded: string[]): Promise<Omit<Submission, 'resolve' | 'reject'>> {
 		if (encoded.length === 0 || encoded.length > MAX_SUBMITTED_BLOCKS) {
@@ -346,6 +384,7 @@ export class KeetaNetContractsAnchorHTTPServer extends KeetaAnchorMetadataServer
 
 		const chain = this.resolvedCertificateChainRequirement;
 		const blocks: KeetaNetBlock[] = [];
+		const unpublished: KeetaNetBlock[] = [];
 		const calls: Call[] = [];
 		const contracts = new Set<string>();
 		for (const bytes of encoded) {
@@ -359,10 +398,8 @@ export class KeetaNetContractsAnchorHTTPServer extends KeetaAnchorMetadataServer
 			if (block.network !== this.#client.network) {
 				throw(new Errors.CallFailed({ kind: 'invalidBlock' }, 'The block is for another network'));
 			}
-			// A block already on the ledger was spent: its chain has moved on, and so no representative would vote for it again.
-			if (await this.#client.client.getBlock(block.hash) !== null) {
-				throw(new Errors.CallFailed({ kind: 'invalidBlock' }, `Block ${block.hash.toString()} is already published`));
-			}
+			// The ledger holds only final blocks.
+			const final = await this.#client.client.getBlock(block.hash) !== null;
 			if (!block.operations.some((operation) => operation.type === OperationType.CONTRACT_CALL)) {
 				throw(new Errors.CallFailed({ kind: 'invalidBlock' }, `Block ${block.hash.toString()} calls no contract: submit only blocks carrying calls`));
 			}
@@ -378,20 +415,27 @@ export class KeetaNetContractsAnchorHTTPServer extends KeetaAnchorMetadataServer
 				if (operation.validUntil.valueOf() < Date.now() + this.#minValidForMs) {
 					throw(new Errors.CallFailed({ kind: 'invalidBlock' }, `The call at ${operationIndex} may run until ${operation.validUntil.toISOString()}: the sequencer takes calls with at least ${this.#minValidForMs / 1000} seconds to run`));
 				}
-				calls.push({ block, operationIndex, contract });
+				const call = { block, operationIndex, contract };
+				if (final) {
+					await this.#assertNotRun(call);
+				}
+				calls.push(call);
 				contracts.add(contract);
 				for (const account of operation.accounts) {
 					contracts.add(account.owner.publicKeyString.get());
 				}
 			}
 
-			this.#assertPaysFee(block);
+			this.#assertPaysFee(block, final);
 
 			const signer = block.signer;
 			for (const account of Array.isArray(signer) ? [block.account] : [block.account, signer]) {
 				await assertAccountCertificateChain(account.assertAccount(), chain);
 			}
 			blocks.push(block);
+			if (!final) {
+				unpublished.push(block);
+			}
 		}
 
 		const [first] = calls;
@@ -405,15 +449,28 @@ export class KeetaNetContractsAnchorHTTPServer extends KeetaAnchorMetadataServer
 			await this.#assertSequenced(contract);
 		}
 
-		return({ blocks, calls, contract: first.contract, contracts });
+		return({ blocks, unpublished, calls, contract: first.contract, contracts, committed: unpublished.length === 0 });
 	}
 
-	/** Refuse a block that does not pay the fee for its calls. */
-	#assertPaysFee(block: KeetaNetBlock): void {
-		const fee = this.#fee;
-		if (fee === undefined) {
+	/** Refuse a final call that has run: representatives run a call once. */
+	async #assertNotRun(call: Call): Promise<void> {
+		const mark = runMark(call);
+		const { version } = await this.#client.client.getContractState(mark.owner, mark.id);
+		if (version !== 0n) {
+			throw(new Errors.CallFailed({ kind: 'invalidBlock' }, `The call ${callKey(call)} has run already: a call runs once`));
+		}
+	}
+
+	/**
+	 * Refuse a block that does not pay the fee for its calls: the `final`
+	 * schedule if its caller published it, so that the sequencer pays no
+	 * vote fees for it.
+	 */
+	#assertPaysFee(block: KeetaNetBlock, final: boolean): void {
+		if (this.#fee === undefined) {
 			return;
 		}
+		const fee = { token: this.#fee.token, ...(final ? this.#fee.final : this.#fee) };
 		const gasLimits = block.operations.flatMap((operation) => (operation.type === OperationType.CONTRACT_CALL ? [operation.gasLimit] : []));
 		const owed = feeFor(fee, gasLimits);
 		const paid = block.operations.reduce((total, operation) => {
@@ -423,22 +480,40 @@ export class KeetaNetContractsAnchorHTTPServer extends KeetaAnchorMetadataServer
 			return(total + operation.amount);
 		}, 0n);
 		if (paid < owed) {
-			throw(new Errors.CallFailed({ kind: 'fee' }, `The block pays ${paid} of the ${owed} its calls cost (${fee.perCall} per call and ${fee.perGas} per unit of gas limit, in ${fee.token.publicKeyString.get()}, sent to ${this.#sequencerAddress})`));
+			throw(new Errors.CallFailed({ kind: 'fee' }, `The block pays ${paid} of the ${owed} its calls cost${final ? ', already final' : ''} (${fee.perCall} per call and ${fee.perGas} per unit of gas limit, in ${fee.token.publicKeyString.get()}, sent to ${this.#sequencerAddress})`));
 		}
 	}
 
-	/** Queue a submission and wait for its staple. */
+	/**
+	 * Queue a submission and wait for its staple. A call already waiting is
+	 * refused: anyone can submit a final call, and the same call twice in
+	 * one staple would have representatives refuse it all.
+	 */
 	async #submit(parsed: Omit<Submission, 'resolve' | 'reject'>): Promise<KeetaContractsAnchorSubmitResult> {
 		const queued = this.#queue.reduce((total, submission) => total + submission.blocks.length, 0);
 		if (queued + parsed.blocks.length > this.#maxQueuedBlocks) {
 			throw(new Errors.CallFailed({ kind: 'refused' }, 'The sequencer has too many calls waiting; try again later'));
 		}
-		const result = new Promise<KeetaContractsAnchorSubmitResult>((resolve, reject) => {
-			this.#queue.push({ ...parsed, resolve, reject });
-		});
-		this.#startPump();
+		const keys = parsed.calls.map(callKey);
+		const waiting = keys.find((key, index) => this.#pending.has(key) || keys.indexOf(key) !== index);
+		if (waiting !== undefined) {
+			throw(new Errors.CallFailed({ kind: 'invalidBlock' }, `The call ${waiting} is already waiting to run`));
+		}
+		for (const key of keys) {
+			this.#pending.add(key);
+		}
+		try {
+			const result = new Promise<KeetaContractsAnchorSubmitResult>((resolve, reject) => {
+				this.#queue.push({ ...parsed, resolve, reject });
+			});
+			this.#startPump();
 
-		return(await result);
+			return(await result);
+		} finally {
+			for (const key of keys) {
+				this.#pending.delete(key);
+			}
+		}
 	}
 
 	/** Start publishing the queue, unless that is under way. */
@@ -529,14 +604,15 @@ export class KeetaNetContractsAnchorHTTPServer extends KeetaAnchorMetadataServer
 
 	/**
 	 * Make a submission's blocks final: a staple of their own, on the
-	 * callers' chains, before anything runs.
+	 * callers' chains, before anything runs. Blocks their callers published
+	 * are final already.
 	 */
 	async #commit(submission: Submission): Promise<void> {
 		try {
-			await this.#vote([...submission.blocks], { payFees: true });
+			await this.#vote([...submission.unpublished], { payFees: true });
 		} catch (error) {
 			// The staple may have landed even though the reply was lost.
-			const [first] = submission.blocks;
+			const [first] = submission.unpublished;
 			if (first === undefined || await this.#client.client.getBlock(first.hash).catch(() => null) === null) {
 				throw(Errors.CallFailed.isInstance(error) ? error : new Errors.CallFailed({ kind: 'refused' }, `Representatives refused the call's block: ${errorMessage(error)}`));
 			}
@@ -911,7 +987,7 @@ export class KeetaNetContractsAnchorHTTPServer extends KeetaAnchorMetadataServer
 		const fee = this.#fee;
 		return({
 			sequencer: this.#sequencerAddress,
-			...(fee !== undefined ? { fee: { token: fee.token.publicKeyString.get(), perCall: fee.perCall.toString(), perGas: fee.perGas.toString() }} : {}),
+			...(fee !== undefined ? { fee: { token: fee.token.publicKeyString.get(), perCall: fee.perCall.toString(), perGas: fee.perGas.toString(), final: { perCall: fee.final.perCall.toString(), perGas: fee.final.perGas.toString() }}} : {}),
 			operations: {
 				submit: (new URL('/api/submit', this.url)).toString()
 			},

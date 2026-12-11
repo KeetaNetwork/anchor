@@ -12,8 +12,8 @@ import type { Logger } from '../../lib/log/index.ts';
 import Resolver from '../../lib/resolver.js';
 import type { ServiceMetadata, SharedLookupCriteria } from '../../lib/resolver.ts';
 import { KeetaAnchorError } from '../../lib/error.js';
-import type { ContractInstruction, Hex, KeetaContractsAnchorCallOutcome, KeetaContractsAnchorSubmitResult } from './common.js';
-import { Errors, feeFor, isKeetaContractsAnchorSubmitResponseJSON } from './common.js';
+import type { ContractInstruction, Hex, KeetaContractsAnchorCallOutcome, KeetaContractsAnchorFeeSchedule, KeetaContractsAnchorSubmitResult } from './common.js';
+import { Errors, feeFor, feeScheduleOf, isKeetaContractsAnchorSubmitResponseJSON } from './common.js';
 import { Buffer } from '../../lib/utils/buffer.js';
 import type { BlockJSONOperations } from '@keetanetwork/keetanet-client/lib/block/operations.js';
 
@@ -64,6 +64,18 @@ export interface KeetaContractsAnchorCallInput {
 	fee?: { sequencer: KeetaNetAccount | string; token: KeetaNetAccount | string; amount: bigint; };
 }
 
+export interface KeetaContractsAnchorCallOptions {
+	/**
+	 * Who publishes the call's block: the sequencer (the default), which
+	 * pays the network's vote fees for it, or this caller, which pays them
+	 * itself and then submits the final block, for the sequencer's lower
+	 * `final` fee. A call published by its caller that the sequencer then
+	 * does not run keeps its funds in its escrow: submit the block again
+	 * before it expires, or `refund` it after.
+	 */
+	publish?: 'sequencer' | 'caller';
+}
+
 /** What a call did: the representatives' outcome, decoded. */
 export interface KeetaContractsAnchorCallResult {
 	/** Hashes of the blocks of the staple that ran the call (the sequencer's orderings), in order */
@@ -102,25 +114,41 @@ function toAccount(account: KeetaNetAccount | string): KeetaNetAccount {
 export class KeetaContractsAnchorProvider {
 	readonly providerID: string;
 	readonly sequencer: string;
-	/** What the sequencer charges per call; `undefined` if nothing */
-	readonly fee: { token: string; perCall: bigint; perGas: bigint; } | undefined;
+	/**
+	 * What the sequencer charges per call; `undefined` if nothing. `final`
+	 * is for a block its caller published (the full fee, if the sequencer
+	 * names none).
+	 */
+	readonly fee: { token: string; perCall: bigint; perGas: bigint; final: { perCall: bigint; perGas: bigint; }; } | undefined;
 	readonly #operations: { [name in Operation]?: string; };
 	readonly #parent: KeetaContractsAnchorClient;
 
-	constructor(providerID: string, info: { sequencer: string; fee?: { token: string; perCall: string; perGas: string; } | undefined; operations: { [name in Operation]?: string; }; }, parent: KeetaContractsAnchorClient) {
+	constructor(providerID: string, info: { sequencer: string; fee?: KeetaContractsAnchorFeeSchedule | undefined; operations: { [name in Operation]?: string; }; }, parent: KeetaContractsAnchorClient) {
 		this.providerID = providerID;
 		this.sequencer = info.sequencer;
-		this.fee = info.fee === undefined ? undefined : { token: info.fee.token, perCall: BigInt(info.fee.perCall), perGas: BigInt(info.fee.perGas) };
+		if (info.fee === undefined) {
+			this.fee = undefined;
+		} else {
+			const perCall = BigInt(info.fee.perCall);
+			const perGas = BigInt(info.fee.perGas);
+			const final = info.fee.final === undefined ? { perCall, perGas } : { perCall: BigInt(info.fee.final.perCall), perGas: BigInt(info.fee.final.perGas) };
+			this.fee = { token: info.fee.token, perCall, perGas, final };
+		}
 		this.#operations = info.operations;
 		this.#parent = parent;
 	}
 
-	/** The fee this sequencer charges for one call with this gas limit, and the token it is in; `undefined` if nothing. */
-	feeFor(gasLimit: bigint = DEFAULT_GAS_LIMIT): { sequencer: string; token: string; amount: bigint; } | undefined {
+	/**
+	 * The fee this sequencer charges for one call with this gas limit, and
+	 * the token it is in; `undefined` if nothing. `final`: for a block its
+	 * caller publishes.
+	 */
+	feeFor(gasLimit: bigint = DEFAULT_GAS_LIMIT, options: { final?: boolean; } = {}): { sequencer: string; token: string; amount: bigint; } | undefined {
 		if (this.fee === undefined) {
 			return(undefined);
 		}
-		return({ sequencer: this.sequencer, token: this.fee.token, amount: feeFor(this.fee, [gasLimit]) });
+		const schedule = options.final === true ? this.fee.final : this.fee;
+		return({ sequencer: this.sequencer, token: this.fee.token, amount: feeFor(schedule, [gasLimit]) });
 	}
 
 	#url(operation: Operation): string {
@@ -134,9 +162,9 @@ export class KeetaContractsAnchorProvider {
 
 	/**
 	 * Submit signed blocks carrying contract calls. The sequencer publishes
-	 * them, runs their calls once they are final, and returns once the
-	 * network has published the staple that ran them, with the outcome of
-	 * their calls (and any payouts delivered).
+	 * them (but those already final), runs their calls once they are final,
+	 * and returns once the network has published the staple that ran them,
+	 * with the outcome of their calls (and any payouts delivered).
 	 */
 	async submit(blocks: KeetaNetBlock[]): Promise<KeetaContractsAnchorSubmitResult> {
 		const response = await fetch(this.#url('submit'), {
@@ -170,12 +198,18 @@ export class KeetaContractsAnchorProvider {
 	}
 
 	/** Call a contract: sign a block with the call (and its funds) and have it ordered. */
-	async call(input: KeetaContractsAnchorCallInput): Promise<KeetaContractsAnchorCallResult> {
+	async call(input: KeetaContractsAnchorCallInput, options: KeetaContractsAnchorCallOptions = {}): Promise<KeetaContractsAnchorCallResult> {
+		const final = options.publish === 'caller';
 		return(await this.#parent.serial(async () => {
-			const fee = input.fee ?? this.feeFor(input.gasLimit ?? DEFAULT_GAS_LIMIT);
+			const fee = input.fee ?? this.feeFor(input.gasLimit ?? DEFAULT_GAS_LIMIT, { final });
 			const block = await this.#parent.callBlock({ ...input, ...(fee !== undefined ? { fee } : {}) });
+			if (final) {
+				await this.#parent.publish(block, 'call');
+			}
 			const result = await this.submit([block]);
-			this.#parent.published(block);
+			if (!final) {
+				this.#parent.published(block);
+			}
 			const outcome = result.calls.find((call: KeetaContractsAnchorCallOutcome) => call.block === block.hash.toString().toLowerCase());
 			if (outcome === undefined) {
 				throw(new Error('The sequencer did not report the call\'s outcome'));
@@ -229,6 +263,20 @@ export class KeetaContractsAnchorClient {
 	/** @internal Record a block from this account as published. */
 	published(block: KeetaNetBlock): void {
 		this.#head = block.hash;
+	}
+
+	/**
+	 * @internal Publish a block from this account, paying the network's
+	 * vote fees, if any, and record it (or its fee block) as the head.
+	 */
+	async publish(block: KeetaNetBlock, what: string): Promise<void> {
+		const published = await this.client.client.transmit([block], this.client.config.generateFeeBlock !== undefined ? { generateFeeBlock: this.client.config.generateFeeBlock } : {});
+		if (!published.publish) {
+			throw(new Error(`The network did not accept the ${what}`));
+		}
+		// When the network charges for votes, the staple ends with this account's fee block: that is its head.
+		const ours = published.voteStaple.blocks.filter((entry) => entry.account.comparePublicKey(this.account));
+		this.published(ours.at(-1) ?? block);
 	}
 
 	async #previous(): Promise<Previous> {
@@ -329,13 +377,7 @@ export class KeetaContractsAnchorClient {
 				createsTokens: input.createsTokens === true,
 				...(input.admin !== undefined ? { admin: toAccount(input.admin) } : {})
 			}]);
-			const published = await this.client.client.transmit([block], this.client.config.generateFeeBlock !== undefined ? { generateFeeBlock: this.client.config.generateFeeBlock } : {});
-			if (!published.publish) {
-				throw(new Error('The network did not accept the deploy'));
-			}
-			// When the network charges for votes, the staple ends with this account's fee block: that is its head.
-			const ours = published.voteStaple.blocks.filter((entry) => entry.account.comparePublicKey(this.account));
-			this.published(ours.at(-1) ?? block);
+			await this.publish(block, 'deploy');
 
 			return({ contract: contract.publicKeyString.get(), block: block.hash.toString().toLowerCase() });
 		}));
@@ -413,9 +455,7 @@ export class KeetaContractsAnchorClient {
 					}
 				}
 
-				const fee = 'fee' in info && typeof info.fee === 'object' && info.fee !== null && 'token' in info.fee && 'perCall' in info.fee && 'perGas' in info.fee && typeof info.fee.token === 'string' && typeof info.fee.perCall === 'string' && typeof info.fee.perGas === 'string'
-					? { token: info.fee.token, perCall: info.fee.perCall, perGas: info.fee.perGas }
-					: undefined;
+				const fee = feeScheduleOf('fee' in info ? info.fee : undefined);
 
 				return(new KeetaContractsAnchorProvider(id, { sequencer: info.sequencer, fee, operations }, this));
 			} catch (error) {

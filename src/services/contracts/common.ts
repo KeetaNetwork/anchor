@@ -92,11 +92,37 @@ export type KeetaContractsAnchorSubmitResponseJSON = ({ ok: true; } & KeetaContr
  * sequencer: `perCall` for each `CONTRACT_CALL` in the block, plus `perGas`
  * for each unit of gas the calls may use (their gas limits). Amounts are
  * atomic units, in decimal.
+ *
+ * `final` is what a block its caller published itself pays: its caller
+ * paid the network's vote fees for it, so the sequencer only orders its
+ * calls (a staple representatives vote on for nothing).
  */
 export interface KeetaContractsAnchorFeeSchedule {
 	token: string;
 	perCall: Decimal;
 	perGas: Decimal;
+	final?: { perCall: Decimal; perGas: Decimal; };
+}
+
+function isDecimal(input: unknown): input is Decimal {
+	return(typeof input === 'string' && /^[0-9]{1,78}$/u.test(input));
+}
+
+/** A sequencer's fee schedule, from its service metadata's `fee`; `undefined` if it has none, or it is malformed. */
+export function feeScheduleOf(fee: unknown): KeetaContractsAnchorFeeSchedule | undefined {
+	if (typeof fee !== 'object' || fee === null || !('token' in fee) || !('perCall' in fee) || !('perGas' in fee)) {
+		return(undefined);
+	}
+	if (typeof fee.token !== 'string' || !isDecimal(fee.perCall) || !isDecimal(fee.perGas)) {
+		return(undefined);
+	}
+	const schedule: KeetaContractsAnchorFeeSchedule = { token: fee.token, perCall: fee.perCall, perGas: fee.perGas };
+	const final: unknown = 'final' in fee ? fee.final : undefined;
+	if (typeof final === 'object' && final !== null && 'perCall' in final && 'perGas' in final && isDecimal(final.perCall) && isDecimal(final.perGas)) {
+		schedule.final = { perCall: final.perCall, perGas: final.perGas };
+	}
+
+	return(schedule);
 }
 
 /** The fee a block with calls of these gas limits owes under `schedule`. */

@@ -124,9 +124,9 @@ contractTest('a call its contract refuses lands as a failed call, without holdin
 	const next = await bobProvider.call({ instruction: instruction(contract, [{ name: 'counter', writable: true }], probe.increment(0)) });
 	expect(next.writes[0]?.version).toBe(2n);
 
-	// A block already published is refused at once, not voted on again.
+	// A call that has run is refused at once, not voted on again.
 	const replayed = await bobProvider.submit([new KeetaNet.lib.Block(Buffer.from((await world.client.client.getBlock(next.block))?.toBytes() ?? new ArrayBuffer(0)))]).catch((error: unknown) => error);
-	expect(Errors.CallFailed.isInstance(replayed) && replayed.kind === 'invalidBlock' && replayed.message.includes('already published')).toBe(true);
+	expect(Errors.CallFailed.isInstance(replayed) && replayed.kind === 'invalidBlock' && replayed.message.includes('has run already')).toBe(true);
 }, 120_000);
 
 contractTest('calls carry their funds, and contracts pay out on their own authority, delivered by the sequencer', async () => {
@@ -232,7 +232,7 @@ contractTest('every call pays the sequencer\'s fee, so none is free', async () =
 	const alice = newAccount();
 	await world.give(alice, 10_000_000n);
 	const { contracts, provider } = await world.as(alice);
-	expect(provider.fee).toEqual({ token: world.client.baseToken.publicKeyString.get(), perCall: 1_000n, perGas: 1n });
+	expect(provider.fee).toEqual({ token: world.client.baseToken.publicKeyString.get(), perCall: 1_000n, perGas: 1n, final: { perCall: 1_000n, perGas: 0n }});
 	const { contract } = await contracts.deploy({ code: program('keeta_probe'), sequencer: provider });
 	const counter = instruction(contract, [{ name: 'counter', writable: true }], probe.increment(0));
 
@@ -291,4 +291,71 @@ contractTest('the sequencer never dates an ordering before the one it follows, s
 	const result = await provider.call({ instruction: instruction(contract, [{ name: 'counter', writable: true }], probe.increment(0)) });
 	const ordering = await world.client.client.getBlock(new KeetaNet.lib.Block.Hash(result.blocks[0] ?? ''));
 	expect(ordering?.date.valueOf()).toBeGreaterThanOrEqual(ahead.valueOf());
+}, 120_000);
+
+contractTest('a caller can publish its call itself, paying the vote fees, and the sequencer runs it once final, for a lower fee', async () => {
+	await using world = await setup({ fee: { perCall: 1_000n, perGas: 1n, final: { perCall: 500n, perGas: 0n }}});
+	const alice = newAccount();
+	await world.give(alice, 10_000_000n);
+	await world.give(world.sequencer, 1_000n);
+	const { contracts, provider } = await world.as(alice);
+	expect(provider.fee?.final).toEqual({ perCall: 500n, perGas: 0n });
+	const { contract } = await contracts.deploy({ code: program('keeta_probe'), sequencer: provider });
+	const counter = instruction(contract, [{ name: 'counter', writable: true }], probe.increment(0));
+
+	// With vote fees on, alice pays the call's own; the sequencer pays none, since the staple that runs the call is
+	// voted on for nothing, and takes only its lower fee.
+	world.fees.enable();
+	const sequencerBefore = await world.balance(world.sequencer);
+	const aliceBefore = await world.balance(alice);
+	const ran = await provider.call({ instruction: counter, gasLimit: 50_000n }, { publish: 'caller' });
+	expect(ran.writes).toEqual([{ owner: contract, id: stateId('counter').toString('hex'), version: 1n }]);
+	expect(await world.balance(world.sequencer) - sequencerBefore).toBe(500n);
+	expect(aliceBefore - await world.balance(alice)).toBe(501n);
+
+	// Her next call, published by the sequencer, follows her fee block, and costs the full fee, less the vote fee the
+	// sequencer pays.
+	const next = await provider.call({ instruction: counter, gasLimit: 50_000n });
+	expect(next.writes[0]?.version).toBe(2n);
+	expect(await world.balance(world.sequencer) - sequencerBefore).toBe(500n + 51_000n - 1n);
+	world.fees.disable();
+
+	// The lower fee is for blocks already final: an unpublished block paying it is refused.
+	const cheap = await contracts.callBlock({ instruction: counter, gasLimit: 50_000n, fee: { sequencer: provider.sequencer, token: world.client.baseToken, amount: 500n }});
+	const refused = await provider.submit([cheap]).catch((error: unknown) => error);
+	expect(Errors.CallFailed.isInstance(refused) && refused.kind === 'fee').toBe(true);
+
+	// A final block paying less than that is refused too, and its call has not run.
+	const short = await contracts.callBlock({ instruction: counter, gasLimit: 50_000n, fee: { sequencer: provider.sequencer, token: world.client.baseToken, amount: 499n }});
+	await contracts.publish(short, 'call');
+	const unpaid = await provider.submit([short]).catch((error: unknown) => error);
+	expect(Errors.CallFailed.isInstance(unpaid) && unpaid.kind === 'fee' && unpaid.message.includes('already final')).toBe(true);
+	expect((await contracts.getState(contract, stateId('counter'))).version).toBe(2n);
+}, 120_000);
+
+contractTest('anyone can submit a final call, but it runs once', async () => {
+	await using world = await setup({ batchWindowMs: 200 });
+	const [alice, bob] = [newAccount(), newAccount()];
+	await world.give(alice, 1_000n);
+	const { contracts } = await world.as(alice);
+	const { provider: bobProvider } = await world.as(bob);
+	const { contract } = await contracts.deploy({ code: program('keeta_escrow'), sequencer: bobProvider });
+	const baseToken = world.client.baseToken;
+
+	// Alice publishes a funded call herself; bob hands it to the sequencer twice at once. One submission runs it,
+	// taking its funds from its escrow; the other is refused before anything is voted on.
+	const open = instruction(contract, [{ name: 'escrow', writable: true }], escrow.open(newAccount(), newAccount(), BigInt(Date.now() + 3_600_000)));
+	const block = await contracts.callBlock({ instruction: open, funds: [{ token: baseToken, amount: 100n }] });
+	await contracts.publish(block, 'call');
+	const [first, second] = await Promise.allSettled([bobProvider.submit([block]), bobProvider.submit([block])]);
+	const outcomes = [first, second].map((settled) => settled.status);
+	expect(outcomes.sort()).toEqual(['fulfilled', 'rejected']);
+	const rejected = [first, second].find((settled) => settled.status === 'rejected');
+	expect(rejected?.status === 'rejected' && Errors.CallFailed.isInstance(rejected.reason) && rejected.reason.kind === 'invalidBlock').toBe(true);
+	expect(await world.balance(contract)).toBe(100n);
+	expect(await world.balance(KeetaNet.lib.Contract.escrowAddress(alice, block.previous, 1))).toBe(0n);
+
+	// Once it has run, it is refused at once.
+	const again = await bobProvider.submit([block]).catch((error: unknown) => error);
+	expect(Errors.CallFailed.isInstance(again) && again.kind === 'invalidBlock' && again.message.includes('has run already')).toBe(true);
 }, 120_000);

@@ -114,7 +114,7 @@ export interface ContractsTestWorld {
 	[Symbol.asyncDispose](): Promise<void>;
 }
 
-export async function setup(options: { batchWindowMs?: number; fee?: { perCall: bigint; perGas: bigint; }; } = {}): Promise<ContractsTestWorld> {
+export async function setup(options: { batchWindowMs?: number; fee?: { perCall: bigint; perGas: bigint; final?: { perCall: bigint; perGas: bigint; }; }; } = {}): Promise<ContractsTestWorld> {
 	const sequencer = newAccount();
 	const nodeAndClient = await createNodeAndClient(sequencer);
 	nodeAndClient.fees.disable();
