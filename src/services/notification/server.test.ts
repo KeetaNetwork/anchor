@@ -128,8 +128,7 @@ test('notification server rejects invalid signatures', async () => {
 		})
 	});
 
-	expect(badRegisterResponse.status).toBeGreaterThanOrEqual(400);
-	expect(badRegisterResponse.status).toBeLessThan(600);
+	expect(badRegisterResponse.status).toBe(400);
 
 	// Invalid listTargets signature
 	const listSigned = await signRequest(account.assertAccount(), { method: 'GET', url: new URL('/api/targets', baseURL) }, getNotificationListTargetsRequestSignable());
@@ -143,8 +142,7 @@ test('notification server rejects invalid signatures', async () => {
 		headers: { 'Accept': 'application/json' }
 	});
 
-	expect(badListResponse.status).toBeGreaterThanOrEqual(400);
-	expect(badListResponse.status).toBeLessThan(600);
+	expect(badListResponse.status).toBe(400);
 
 	// Invalid deleteTarget signature
 	const deleteSigned = await signRequest(account.assertAccount(), { method: 'POST', url: new URL('/api/delete-target', baseURL), body: { account: account.publicKeyString.get(), id: 'some-id' }}, getNotificationDeleteTargetRequestSignable({ id: 'some-id' }));
@@ -159,8 +157,7 @@ test('notification server rejects invalid signatures', async () => {
 		})
 	});
 
-	expect(badDeleteResponse.status).toBeGreaterThanOrEqual(400);
-	expect(badDeleteResponse.status).toBeLessThan(600);
+	expect(badDeleteResponse.status).toBe(400);
 }, 10_000);
 
 test('notification server creates, lists, and deletes subscriptions', async () => {

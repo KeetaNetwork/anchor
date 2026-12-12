@@ -286,7 +286,17 @@ export async function VerifySignedData(
 	const timestampString = signed.timestamp;
 	const signatureBuffer = Buffer.from(signed.signature, 'base64');
 
+	/* A signature of the wrong size cannot verify, and account.verify() throws on it */
+	if (account.signatureSize !== null && signatureBuffer.length !== account.signatureSize) {
+		return(false);
+	}
+
+	/* A string that is not a date gives an invalid Date, and toISOString() throws on it */
 	const timestamp = new Date(timestampString);
+	if (Number.isNaN(timestamp.valueOf())) {
+		return(false);
+	}
+
 	/*
 	 * Enforce that the timestamp string is in valid ISO 8601 format,
 	 * not just a date that can be parsed

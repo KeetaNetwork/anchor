@@ -1,5 +1,9 @@
 import { expect, test } from 'vitest';
+import { createAssert } from 'typia';
+import { lib as KeetaNetLib } from '@keetanetwork/keetanet-client';
 import * as HTTPServer from './index.js';
+import { addSignatureToURL, verifyBodyAuth, verifyURLAuth } from './common.js';
+import { signRequest } from './request-signing.js';
 import { KeetaAnchorUserError } from '../error.js';
 import crypto from 'crypto';
 import * as http from 'node:http';
@@ -966,4 +970,92 @@ test('body limit: a route without its own limit refuses a JSON body over 1 MiB',
 
 	const small = await sendChunked(new URL('/api/echo', server.url), 'POST', 'application/json', [ Buffer.from(JSON.stringify({ data: 'x' })) ]);
 	expect(small).toBe(200);
+}, 30000);
+
+test('signed requests: a malformed signature or timestamp is a user error', async function() {
+	const assertSignedBody = createAssert<{ account: string; signed?: unknown; }>();
+
+	await using server = new (class extends HTTPServer.KeetaNetAnchorHTTPServer<HTTPServer.KeetaAnchorHTTPServerConfig> {
+		protected async initRoutes(): Promise<HTTPServer.Routes> {
+			return({
+				'POST /api/signed-body': async (_ignore_params, body, _ignore_headers, url) => {
+					await verifyBodyAuth(this.requestAuthContext('POST', url, body), assertSignedBody(body), function() {
+						return([ 'op' ]);
+					});
+
+					return({ output: JSON.stringify({ ok: true }) });
+				},
+				'GET /api/signed-url': async (_ignore_params, _ignore_body, _ignore_headers, url) => {
+					await verifyURLAuth(this.requestAuthContext('GET', url), function() {
+						return([ 'op' ]);
+					});
+
+					return({ output: JSON.stringify({ ok: true }) });
+				}
+			});
+		}
+	})({ port: 0 });
+	await server.start();
+
+	const account = KeetaNetLib.Account.fromSeed(KeetaNetLib.Account.generateRandomSeed(), 0);
+	const wrongSignature = Buffer.alloc(64, 7).toString('base64');
+
+	async function sendBody(change: (signed: { [key: string]: string; }) => void): Promise<{ status: number; body: unknown; }> {
+		const url = new URL('/api/signed-body', server.url);
+		const body = { account: account.publicKeyString.get() };
+		const signed: { [key: string]: string; } = { ...await signRequest(account, { method: 'POST', url, body }, [ 'op' ]) };
+		change(signed);
+
+		const response = await fetch(url, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ ...body, signed })
+		});
+
+		return({ status: response.status, body: await response.json() });
+	}
+
+	async function sendURL(change: (url: URL) => void): Promise<{ status: number; body: unknown; }> {
+		const url = new URL('/api/signed-url', server.url);
+		const signedField = await signRequest(account, { method: 'GET', url }, [ 'op' ]);
+		const signedURL = addSignatureToURL(url, { signedField, account });
+		change(signedURL);
+
+		const response = await fetch(signedURL);
+
+		return({ status: response.status, body: await response.json() });
+	}
+
+	/* A valid signature is accepted */
+	expect(await sendBody(function() { /* unchanged */ })).toEqual({ status: 200, body: { ok: true }});
+	expect(await sendURL(function() { /* unchanged */ })).toEqual({ status: 200, body: { ok: true }});
+
+	/* A well-formed signature that does not verify is refused as before */
+	expect(await sendBody(function(signed) {
+		signed['signature'] = wrongSignature;
+	})).toMatchObject({ status: 400, body: { ok: false, error: 'Invalid signature' }});
+	expect(await sendURL(function(url) {
+		url.searchParams.set('signed.signature', wrongSignature);
+	})).toMatchObject({ status: 400, body: { ok: false, error: 'Invalid signature' }});
+
+	/* A signature that cannot be a signature for this account */
+	for (const signature of [ 'AAAA', '!!!not base64!!!', '', Buffer.alloc(65, 7).toString('base64') ]) {
+		expect(await sendBody(function(signed) {
+			signed['signature'] = signature;
+		})).toMatchObject({ status: 400, body: { ok: false, error: 'Invalid signature' }});
+	}
+	expect(await sendURL(function(url) {
+		url.searchParams.set('signed.signature', 'AAAA');
+	})).toMatchObject({ status: 400, body: { ok: false, error: 'Invalid signature' }});
+
+	/* A timestamp that is not a date */
+	for (const timestamp of [ 'garbage', '' ]) {
+		expect(await sendBody(function(signed) {
+			signed['timestamp'] = timestamp;
+		})).toMatchObject({ status: 400, body: { ok: false, error: 'Invalid signature' }});
+	}
+	expect(await sendURL(function(url) {
+		url.searchParams.set('signed.timestamp', 'garbage');
+	})).toMatchObject({ status: 400, body: { ok: false, error: 'Invalid signature' }});
+
 }, 30000);
