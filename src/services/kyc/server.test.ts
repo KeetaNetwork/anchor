@@ -7,6 +7,7 @@ import { createNodeAndClient } from '../../lib/utils/tests/node.js';
 import Resolver from '../../lib/resolver.js';
 import { addSignatureToURL } from '../../lib/http-server/common.js';
 import { signRequest } from '../../lib/http-server/request-signing.js';
+import { sendJSON } from '../../lib/utils/tests/http.js';
 
 test('KYC Anchor HTTP Server', async function() {
 	const signer = KeetaNet.lib.Account.fromSeed(KeetaNet.lib.Account.generateRandomSeed(), 0);
@@ -127,15 +128,12 @@ test('KYC Anchor HTTP Server', async function() {
 	/*
 	 * A request that fails the type check answers 400, not 500
 	 */
-	const malformedResponse = await fetch(new URL('/api/createVerification', server.url), {
-		method: 'POST',
-		headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
-		body: JSON.stringify({ request: { countryCodes: 5 }})
-	});
-	expect(malformedResponse.status).toBe(400);
-	expect(await malformedResponse.json()).toMatchObject({
-		ok: false,
-		name: 'KeetaAnchorUserValidationError'
+	expect(await sendJSON(new URL('/api/createVerification', server.url), { request: { countryCodes: 5 }})).toMatchObject({
+		status: 400,
+		body: {
+			ok: false,
+			name: 'KeetaAnchorUserValidationError'
+		}
 	});
 });
 

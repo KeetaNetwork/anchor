@@ -3,6 +3,7 @@ import { KeetaNet } from '../../client/index.js';
 import { KeetaNetUsernameAnchorHTTPServer } from './server.js';
 import { USERNAME_MAX_LENGTH, getUsernameClaimSignable, getUsernameReleaseSignable, getUsernameTransferSignable } from './common.js';
 import { signRequest } from '../../lib/http-server/request-signing.js';
+import { sendJSON } from '../../lib/utils/tests/http.js';
 
 const DEBUG = false;
 const logger = DEBUG ? console : undefined;
@@ -312,20 +313,10 @@ test('username server answers 400 naming the field for a request body that fails
 	await server.start();
 	const baseURL = new URL(server.url);
 
-	async function post(path: string, body: unknown): Promise<{ status: number; body: unknown; }> {
-		const response = await fetch(new URL(path, baseURL), {
-			method: 'POST',
-			headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
-			body: JSON.stringify(body)
-		});
-
-		return({ status: response.status, body: await response.json() });
-	}
-
 	const claimSigned = await signRequest(account.assertAccount(), { method: 'POST', url: new URL('/api/claim', baseURL) }, getUsernameClaimSignable({ username: 'alice', account }));
 
 	/* An extra key */
-	expect(await post('/api/claim', { username: 'alice', account: account.publicKeyString.get(), signed: claimSigned, extra: true })).toMatchObject({
+	expect(await sendJSON(new URL('/api/claim', baseURL), { username: 'alice', account: account.publicKeyString.get(), signed: claimSigned, extra: true })).toMatchObject({
 		status: 400,
 		body: {
 			ok: false,
@@ -335,7 +326,7 @@ test('username server answers 400 naming the field for a request body that fails
 	});
 
 	/* A field of the wrong type */
-	expect(await post('/api/release', { account: account.publicKeyString.get(), signed: 'not-signed' })).toMatchObject({
+	expect(await sendJSON(new URL('/api/release', baseURL), { account: account.publicKeyString.get(), signed: 'not-signed' })).toMatchObject({
 		status: 400,
 		body: {
 			ok: false,

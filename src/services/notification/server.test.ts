@@ -11,6 +11,7 @@ import {
 } from './common.js';
 import { signRequest } from '../../lib/http-server/request-signing.js';
 import { addSignatureToURL } from '../../lib/http-server/common.js';
+import { sendJSON } from '../../lib/utils/tests/http.js';
 
 const DEBUG = false;
 const logger = DEBUG ? console : undefined;
@@ -258,27 +259,19 @@ test('notification server answers 400 naming the field for a request body that f
 		logger,
 		notification: {
 			async registerTarget() { return({ id: 'never' }); },
-			async createSubscription() { return({ id: 'never' }); }
+			async deleteTarget() { return({ ok: false }); },
+			async createSubscription() { return({ id: 'never' }); },
+			async deleteSubscription() { return({ ok: false }); }
 		}
 	});
 
 	await server.start();
 	const baseURL = new URL(server.url);
 
-	async function post(path: string, body: unknown): Promise<{ status: number; body: unknown; }> {
-		const response = await fetch(new URL(path, baseURL), {
-			method: 'POST',
-			headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
-			body: JSON.stringify(body)
-		});
-
-		return({ status: response.status, body: await response.json() });
-	}
-
 	const signed = await signRequest(account.assertAccount(), { method: 'POST', url: new URL('/api/target', baseURL), body: { account: account.publicKeyString.get(), channel }}, getNotificationRegisterTargetRequestSignable({ channel }));
 
 	/* An extra key */
-	expect(await post('/api/target', { account: account.publicKeyString.get(), channel, signed, extra: true })).toMatchObject({
+	expect(await sendJSON(new URL('/api/target', baseURL), { account: account.publicKeyString.get(), channel, signed, extra: true })).toMatchObject({
 		status: 400,
 		body: {
 			ok: false,
@@ -288,12 +281,31 @@ test('notification server answers 400 naming the field for a request body that f
 	});
 
 	/* A field of the wrong type */
-	expect(await post('/api/subscription', { account: account.publicKeyString.get(), subscription: 5, signed })).toMatchObject({
+	expect(await sendJSON(new URL('/api/subscription', baseURL), { account: account.publicKeyString.get(), subscription: 5, signed })).toMatchObject({
 		status: 400,
 		body: {
 			ok: false,
 			name: 'KeetaAnchorUserValidationError',
 			data: { fields: [{ path: 'subscription', receivedValue: 5 }] }
+		}
+	});
+
+	/* The delete routes */
+	expect(await sendJSON(new URL('/api/delete-target', baseURL), { account: account.publicKeyString.get(), id: 5, signed })).toMatchObject({
+		status: 400,
+		body: {
+			ok: false,
+			name: 'KeetaAnchorUserValidationError',
+			data: { fields: [{ path: 'id', receivedValue: 5 }] }
+		}
+	});
+
+	expect(await sendJSON(new URL('/api/delete-subscription', baseURL), { account: account.publicKeyString.get(), id: 5, signed })).toMatchObject({
+		status: 400,
+		body: {
+			ok: false,
+			name: 'KeetaAnchorUserValidationError',
+			data: { fields: [{ path: 'id', receivedValue: 5 }] }
 		}
 	});
 }, 10_000);

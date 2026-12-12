@@ -11,6 +11,7 @@ import { isKeetaAssetMovementAnchorGetAccountStatusResponse } from './common.gen
 import { signRequest } from '../../lib/http-server/request-signing.js';
 import { MemoryReplayGuard } from '../../lib/http-server/replay-guard.js';
 import { SignData } from '../../lib/utils/signing.js';
+import { sendJSON } from '../../lib/utils/tests/http.js';
 
 function makeServerConfig(overrides: Partial<KeetaAnchorAssetMovementServerConfig> = {}): KeetaAnchorAssetMovementServerConfig {
 	const asset = KeetaNet.lib.Account.fromSeed(KeetaNet.lib.Account.generateRandomSeed(), 0, KeetaNet.lib.Account.AccountKeyAlgorithm.TOKEN);
@@ -371,17 +372,7 @@ test('Asset Movement Server answers 400 naming the field for a request body that
 	});
 	await server.start();
 
-	async function post(path: string, body: unknown): Promise<{ status: number; body: unknown; }> {
-		const response = await fetch(new URL(path, server.url), {
-			method: 'POST',
-			headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
-			body: JSON.stringify(body)
-		});
-
-		return({ status: response.status, body: await response.json() });
-	}
-
-	expect(await post('/api/initiateTransfer', { asset: 'X', from: { location: 'chain:keeta:123' }, to: { location: 'chain:evm:123', recipient: '0x0' }, value: 5 })).toMatchObject({
+	expect(await sendJSON(new URL('/api/initiateTransfer', server.url), { asset: 'X', from: { location: 'chain:keeta:123' }, to: { location: 'chain:evm:123', recipient: '0x0' }, value: 5 })).toMatchObject({
 		status: 400,
 		body: {
 			ok: false,
@@ -390,8 +381,30 @@ test('Asset Movement Server answers 400 naming the field for a request body that
 		}
 	});
 
-	expect(await post('/api/createPersistentForwarding', [])).toMatchObject({
+	expect(await sendJSON(new URL('/api/createPersistentForwarding', server.url), [])).toMatchObject({
 		status: 400,
 		body: { ok: false, name: 'KeetaAnchorUserValidationError' }
+	});
+
+	/*
+	 * A body that passes the request check but whose signed field carries
+	 * an extra key fails the HTTP signed-field check before the signature
+	 * is verified
+	 */
+	const account = KeetaNet.lib.Account.fromSeed(KeetaNet.lib.Account.generateRandomSeed(), 0);
+	expect(await sendJSON(new URL('/api/initiateTransfer', server.url), {
+		asset: 'USD',
+		from: { location: 'chain:keeta:123' },
+		to: { location: 'chain:evm:123', recipient: '0x0' },
+		value: '5',
+		account: account.publicKeyString.get(),
+		signed: { nonce: 'n', timestamp: 't', signature: 's', extra: 1 }
+	})).toMatchObject({
+		status: 400,
+		body: {
+			ok: false,
+			name: 'KeetaAnchorUserValidationError',
+			data: { fields: [{ path: 'extra' }] }
+		}
 	});
 });
