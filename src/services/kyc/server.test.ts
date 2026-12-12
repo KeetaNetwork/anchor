@@ -123,6 +123,20 @@ test('KYC Anchor HTTP Server', async function() {
 	expect(homeResponse.status).toBe(200);
 	const homeText = await homeResponse.text();
 	expect(homeText).toBe('<html><body>Hello World</body></html>');
+
+	/*
+	 * A request that fails the type check answers 400, not 500
+	 */
+	const malformedResponse = await fetch(new URL('/api/createVerification', server.url), {
+		method: 'POST',
+		headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+		body: JSON.stringify({ request: { countryCodes: 5 }})
+	});
+	expect(malformedResponse.status).toBe(400);
+	expect(await malformedResponse.json()).toMatchObject({
+		ok: false,
+		name: 'KeetaAnchorUserValidationError'
+	});
 });
 
 test('KYC Anchor HTTP Server - business (KYB) entity type', async function() {

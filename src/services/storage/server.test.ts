@@ -119,7 +119,7 @@ describe('Storage Server', function() {
 				method: 'POST' as const,
 				headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
 				body: JSON.stringify({}),
-				expectedStatus: 500,
+				expectedStatus: 400,
 				verifyOkIsFalse: true
 			},
 			{
@@ -1143,4 +1143,52 @@ describe('Storage Server', function() {
 		});
 	});
 
+	test('answers 400 naming the field for a request body that fails the type check', function() {
+		return(withServer(async function({ url }) {
+			const userAccount = KeetaNet.lib.Account.fromSeed(KeetaNet.lib.Account.generateRandomSeed(), 0);
+
+			async function send(method: string, path: string, body: unknown): Promise<{ status: number; body: unknown; }> {
+				const response = await fetch(new URL(path, url), {
+					method,
+					headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+					body: JSON.stringify(body)
+				});
+
+				return({ status: response.status, body: await response.json() });
+			}
+
+			expect(await send('PUT', `/api/metadata/user/${userAccount.publicKeyString.get()}/file.txt`, { tags: 5, visibility: 'public' })).toMatchObject({
+				status: 400,
+				body: {
+					ok: false,
+					name: 'KeetaAnchorUserValidationError',
+					data: { fields: [{ path: 'tags', receivedValue: 5 }] }
+				}
+			});
+
+			expect(await send('POST', '/api/search', { criteria: 5 })).toMatchObject({
+				status: 400,
+				body: {
+					ok: false,
+					name: 'KeetaAnchorUserValidationError',
+					data: { fields: [{ path: 'criteria', receivedValue: 5 }] }
+				}
+			});
+
+			/* A well-formed body whose signed field carries an extra key fails the
+			 * dedicated HTTP signed-field check inside verifyBodyAuth, which also
+			 * answered 500 before. */
+			expect(await send('POST', '/api/search', {
+				account: userAccount.publicKeyString.get(),
+				signed: { nonce: 'n', timestamp: 't', signature: 's', extra: 1 },
+				criteria: {}
+			})).toMatchObject({
+				status: 400,
+				body: {
+					ok: false,
+					name: 'KeetaAnchorUserValidationError'
+				}
+			});
+		}));
+	});
 });

@@ -296,6 +296,55 @@ test('username server accepts a transfer authorization and a release once, and o
 	expect(releaseCalls).toBe(1);
 }, 10_000);
 
+test('username server answers 400 naming the field for a request body that fails the type check', async () => {
+	const account = KeetaNet.lib.Account.fromSeed(KeetaNet.lib.Account.generateRandomSeed(), 0);
+
+	await using server = new KeetaNetUsernameAnchorHTTPServer({
+		logger: logger,
+		usernames: {
+			async resolveUsername() { return(null); },
+			async resolveAccount() { return(null); },
+			async claim() { return({ ok: true }); },
+			async releaseUsername() { return({ ok: true }); }
+		}
+	});
+
+	await server.start();
+	const baseURL = new URL(server.url);
+
+	async function post(path: string, body: unknown): Promise<{ status: number; body: unknown; }> {
+		const response = await fetch(new URL(path, baseURL), {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+			body: JSON.stringify(body)
+		});
+
+		return({ status: response.status, body: await response.json() });
+	}
+
+	const claimSigned = await signRequest(account.assertAccount(), { method: 'POST', url: new URL('/api/claim', baseURL) }, getUsernameClaimSignable({ username: 'alice', account }));
+
+	/* An extra key */
+	expect(await post('/api/claim', { username: 'alice', account: account.publicKeyString.get(), signed: claimSigned, extra: true })).toMatchObject({
+		status: 400,
+		body: {
+			ok: false,
+			name: 'KeetaAnchorUserValidationError',
+			data: { fields: [{ path: 'extra' }] }
+		}
+	});
+
+	/* A field of the wrong type */
+	expect(await post('/api/release', { account: account.publicKeyString.get(), signed: 'not-signed' })).toMatchObject({
+		status: 400,
+		body: {
+			ok: false,
+			name: 'KeetaAnchorUserValidationError',
+			data: { fields: [{ path: 'signed', receivedValue: 'not-signed' }] }
+		}
+	});
+}, 10_000);
+
 test('username server metadata exposes unencoded resolve URI template', async () => {
 	await using server = new KeetaNetUsernameAnchorHTTPServer({
 		url: 'https://usernames.example.com',
