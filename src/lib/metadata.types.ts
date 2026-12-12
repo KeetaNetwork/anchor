@@ -84,9 +84,11 @@ export type SharedAnchorCallerCertificateRequirementMetadata = {
 };
 
 /**
- * Validates that `value` is a well-formed `https:` support URL and returns
- * it unchanged. Any other protocol (for example `http:`, `javascript:` or
- * `data:`) is rejected so a client never surfaces an unsafe support link.
+ * Validates that `value` is a well-formed `https:` support URL without
+ * credentials and returns its normalized form (`URL#href`), so the string
+ * handed on is exactly the URL that was validated. Any other protocol (for
+ * example `http:`, `javascript:` or `data:`) is rejected so a client never
+ * surfaces an unsafe support link.
  */
 export function assertSupportURL(value: string): string {
 	const parsed = validateURL(value);
@@ -99,11 +101,7 @@ export function assertSupportURL(value: string): string {
 		throw(new Error('Invalid supportURL: must not contain credentials'));
 	}
 
-	if (parsed.host === '') {
-		throw(new Error('Invalid supportURL: missing host'));
-	}
-
-	return(value);
+	return(parsed.href);
 }
 
 async function resolveClientRenderableContent(content: ToValuizable<ClientRenderableContent>): Promise<ClientRenderableContent> {

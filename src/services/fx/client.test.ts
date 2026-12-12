@@ -60,6 +60,7 @@ const testingLegalField: SharedAnchorMetadataLegalExtension = {
 			description: { type: 'markdown', content: 'Test FX anchor details' },
 			logo: 'https://example.com/fx-logo.png'
 		},
+		supportURL: 'https://example.com/fx-support',
 		disclaimers: [
 			{ purpose: 'general', content: { type: 'plaintext', content: 'Test disclaimer' }},
 			{ purpose: 'general', content: { type: 'markdown', content: 'Test disclaimer' }}
@@ -254,6 +255,11 @@ for (const useDeprecated of [false, true]) {
 						// eslint-disable-next-line @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-explicit-any, @typescript-eslint/consistent-type-assertions
 						Test: await server.serviceMetadata() as any,
 						Test2: {
+							/* Not built by a server, so nothing rejected this http: supportURL before publishing */
+							legal: {
+								anchorDetails: { name: 'Test2 FX Anchor' },
+								supportURL: 'http://example.com/fx-support'
+							},
 							from: [
 								{
 									currencyCodes: [testCurrencyUSD.publicKeyString.get()],
@@ -444,6 +450,30 @@ for (const useDeprecated of [false, true]) {
 
 			const disclaimersFromClientFromTest2 = await fxClient.getLegalDisclaimersById('Test2');
 			expect(disclaimersFromClientFromTest2).toEqual(null)
+
+			/* An http: supportURL is dropped on resolve while the rest of legal is kept */
+			const test2Providers = await fxClient.getBaseProvidersForConversion({
+				from: 'USD',
+				to: '$BTC',
+				amount: 100n,
+				affinity: 'from'
+			}, undefined, { providerIDs: [ 'Test2' ] });
+			expect(test2Providers?.length).toEqual(1);
+			expect(test2Providers?.[0]?.serviceInfo.legal).toEqual({ anchorDetails: { name: 'Test2 FX Anchor' }});
+
+			/* A server configured with an http: supportURL refuses to build its metadata */
+			await using misconfiguredServer = new KeetaNetFXAnchorHTTPServer({
+				account: liquidityProviders[0],
+				client: client,
+				quoteSigner: quoteSigner,
+				fx: {
+					legal: { ...testingLegalField.legal, supportURL: 'http://example.com/fx-support' },
+					// eslint-disable-next-line @typescript-eslint/consistent-type-assertions
+					getConversionRateAndFee: async function() { return({} as Omit<KeetaFXAnchorQuote, 'request' | 'signed' >) }
+				}
+			});
+			await misconfiguredServer.start();
+			await expect(misconfiguredServer.serviceMetadata()).rejects.toThrow('Invalid supportURL protocol');
 		}
 
 		/* Get Estimate from Currency Codes */
