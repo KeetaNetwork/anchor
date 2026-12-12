@@ -358,3 +358,17 @@ for (const testCase of verifyOptionsCases) {
 		expect(result).toBe(testCase.expected);
 	});
 }
+
+test('VerifySignedData: a signature of the wrong size or a timestamp that is not a date resolves false', async function() {
+	const account = KeetaNetLib.Account.fromSeed(KeetaNetLib.Account.generateRandomSeed(), 0);
+	const data = [ 'test-data' ];
+	const signed = await Signing.SignData(account, data);
+
+	for (const signature of [ '', 'AAAA', Buffer.alloc(65, 7).toString('base64') ]) {
+		expect(await Signing.VerifySignedData(account, data, { ...signed, signature })).toBe(false);
+	}
+
+	for (const timestamp of [ '', 'garbage' ]) {
+		expect(await Signing.VerifySignedData(account, data, { ...signed, timestamp })).toBe(false);
+	}
+});
