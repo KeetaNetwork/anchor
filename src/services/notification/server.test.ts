@@ -249,3 +249,51 @@ test('notification server creates, lists, and deletes subscriptions', async () =
 	expect(await deleteResponse.json()).toMatchObject({ ok: true });
 	expect(subscriptions.size).toBe(0);
 }, 10_000);
+
+test('notification server answers 400 naming the field for a request body that fails the type check', async () => {
+	const account = KeetaNet.lib.Account.fromSeed(KeetaNet.lib.Account.generateRandomSeed(), 0);
+	const channel = { type: 'FCM' as const, fcmToken: 'test-token', appId: 'test' };
+
+	await using server = new KeetaNetNotificationAnchorHTTPServer({
+		logger,
+		notification: {
+			async registerTarget() { return({ id: 'never' }); },
+			async createSubscription() { return({ id: 'never' }); }
+		}
+	});
+
+	await server.start();
+	const baseURL = new URL(server.url);
+
+	async function post(path: string, body: unknown): Promise<{ status: number; body: unknown; }> {
+		const response = await fetch(new URL(path, baseURL), {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+			body: JSON.stringify(body)
+		});
+
+		return({ status: response.status, body: await response.json() });
+	}
+
+	const signed = await signRequest(account.assertAccount(), { method: 'POST', url: new URL('/api/target', baseURL), body: { account: account.publicKeyString.get(), channel }}, getNotificationRegisterTargetRequestSignable({ channel }));
+
+	/* An extra key */
+	expect(await post('/api/target', { account: account.publicKeyString.get(), channel, signed, extra: true })).toMatchObject({
+		status: 400,
+		body: {
+			ok: false,
+			name: 'KeetaAnchorUserValidationError',
+			data: { fields: [{ path: 'extra' }] }
+		}
+	});
+
+	/* A field of the wrong type */
+	expect(await post('/api/subscription', { account: account.publicKeyString.get(), subscription: 5, signed })).toMatchObject({
+		status: 400,
+		body: {
+			ok: false,
+			name: 'KeetaAnchorUserValidationError',
+			data: { fields: [{ path: 'subscription', receivedValue: 5 }] }
+		}
+	});
+}, 10_000);

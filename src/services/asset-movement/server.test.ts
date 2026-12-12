@@ -357,3 +357,41 @@ test('Asset Movement Server accepts share-KYC bodies over the 1 MiB default and 
 
 	expect(await post('/api/initiateTransfer')).toBe(413);
 });
+
+test('Asset Movement Server answers 400 naming the field for a request body that fails the type check', async function() {
+	const baseConfig = makeServerConfig();
+	await using server = new KeetaNetAssetMovementAnchorHTTPServer({
+		...baseConfig,
+		assetMovement: {
+			...baseConfig.assetMovement,
+			initiateTransfer: function() {
+				return(Promise.reject(new KeetaAnchorUserError('not implemented')));
+			}
+		}
+	});
+	await server.start();
+
+	async function post(path: string, body: unknown): Promise<{ status: number; body: unknown; }> {
+		const response = await fetch(new URL(path, server.url), {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+			body: JSON.stringify(body)
+		});
+
+		return({ status: response.status, body: await response.json() });
+	}
+
+	expect(await post('/api/initiateTransfer', { asset: 'X', from: { location: 'chain:keeta:123' }, to: { location: 'chain:evm:123', recipient: '0x0' }, value: 5 })).toMatchObject({
+		status: 400,
+		body: {
+			ok: false,
+			name: 'KeetaAnchorUserValidationError',
+			data: { fields: [{ path: 'value', receivedValue: 5 }] }
+		}
+	});
+
+	expect(await post('/api/createPersistentForwarding', [])).toMatchObject({
+		status: 400,
+		body: { ok: false, name: 'KeetaAnchorUserValidationError' }
+	});
+});

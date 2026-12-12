@@ -21,7 +21,7 @@ import type { Account } from '@keetanetwork/keetanet-client/lib/account.js';
 import type * as Signing from '../../lib/utils/signing.js';
 import type { KYCEntityType, ServiceMetadata } from '../../lib/resolver.ts';
 import { kycEntityTypes } from '../../lib/resolver.js';
-import { verifyBodyAuth, verifyURLAuth } from '../../lib/http-server/common.js';
+import { assertUserInput, verifyBodyAuth, verifyURLAuth } from '../../lib/http-server/common.js';
 import { KeetaAnchorMetadataServer } from '../../lib/anchor-metadata-server.js';
 
 const kycProviderURLUndefined = 'NO_KYC_PROVIDER_URL:87f0175c-4d0a-4029-a4f3-ba93ef725654';
@@ -263,7 +263,7 @@ export class KeetaNetKYCAnchorHTTPServer extends KeetaAnchorMetadataServer<NonNu
 				throw(new KeetaAnchorUserError('Invalid request'));
 			}
 
-			const body = assertCreateVerificationRequest(bodyInput.request);
+			const body = assertUserInput(assertCreateVerificationRequest, bodyInput.request);
 			await verifyBodyAuth(requestAuthContext('POST', requestUrl, bodyInput.request), body, noSigningData);
 
 			let response: Partial<KeetaKYCAnchorCreateVerificationResponse> | undefined = {};

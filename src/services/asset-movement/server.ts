@@ -83,7 +83,7 @@ import type { Signable } from '../../lib/utils/signing.js';
 import { verifySignedRequest } from '../../lib/http-server/request-signing.js';
 import type Account from '@keetanetwork/keetanet-client/lib/account.js';
 import type { ExtractOk, HTTPSignedFieldURLParameters } from '../../lib/http-server/common.js';
-import { assertHTTPSignedField, parseSignatureFromURL } from '../../lib/http-server/common.js';
+import { assertHTTPSignedField, assertUserInput, parseSignatureFromURL } from '../../lib/http-server/common.js';
 import type { JSONSerializable } from '@keetanetwork/keetanet-client/lib/utils/conversion.js';
 import type { SharedAnchorMetadataLegalExtension } from '../../lib/metadata.types.js';
 
@@ -284,7 +284,7 @@ export class KeetaNetAssetMovementAnchorHTTPServer extends KeetaAnchorMetadataSe
 					if (!input.assertRequest) {
 						throw(new Error('input.assertRequest is required when method = POST'));
 					}
-					request = input.assertRequest(postData);
+					request = assertUserInput(input.assertRequest, postData);
 				}
 
 				/*
@@ -313,7 +313,7 @@ export class KeetaNetAssetMovementAnchorHTTPServer extends KeetaAnchorMetadataSe
 						}
 
 						account = KeetaNet.lib.Account.fromPublicKeyString(request.account).assertAccount();
-						signed = assertHTTPSignedField(request.signed);
+						signed = assertUserInput(assertHTTPSignedField, request.signed);
 					} else {
 						throw(new Error('when request is not defined, getSignatureFieldAccountFromRequest must be provided'));
 					}

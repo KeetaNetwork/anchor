@@ -4,8 +4,7 @@ import { KeetaAnchorMetadataServer } from '../../lib/anchor-metadata-server.js';
 import * as KeetaNet from '@keetanetwork/keetanet-client';
 import {
 	KeetaAnchorError,
-	KeetaAnchorUserError,
-	KeetaAnchorUserValidationError
+	KeetaAnchorUserError
 } from '../../lib/error.js';
 import {
 	assertConversionInputCanonicalJSON,
@@ -30,6 +29,7 @@ import type {
 } from './common.ts';
 import * as Signing from '../../lib/utils/signing.js';
 import type { KeetaAnchorReplayGuard } from '../../lib/http-server/replay-guard.ts';
+import { assertUserInput } from '../../lib/http-server/common.js';
 import type { AssertNever } from '../../lib/utils/never.ts';
 import type { ServiceMetadata } from '../../lib/resolver.ts';
 import { KeetaAnchorQueueRunner, KeetaAnchorQueueStorageDriverMemory } from '../../lib/queue/index.js';
@@ -47,23 +47,6 @@ import { AsyncDisposableStack } from '../../lib/utils/defer.js';
 import { asleep } from '../../lib/utils/asleep.js';
 import type { SharedAnchorMetadataLegalExtension } from '../../lib/metadata.types.js';
 import { Buffer } from '../../lib/utils/buffer.js';
-
-/**
- * Run a typia assertion on user-supplied input, turning a type guard
- * failure into a {@link KeetaAnchorUserValidationError} so the HTTP
- * server answers 400 with the offending field instead of 500.
- */
-function assertUserInput<T>(assert: (input: unknown) => T, input: unknown): T {
-	try {
-		return(assert(input));
-	} catch (error) {
-		if (KeetaAnchorUserValidationError.isTypeGuardErrorLike(error)) {
-			throw(KeetaAnchorUserValidationError.fromTypeGuardError(error));
-		}
-
-		throw(error);
-	}
-}
 
 /**
  * Extract the "request" member of a POST body, rejecting a missing or

@@ -44,7 +44,7 @@ import {
 } from './common.js';
 import { KeetaAnchorMetadataServer } from '../../lib/anchor-metadata-server.js';
 import { VerifySignedData } from '../../lib/utils/signing.js';
-import { parseSignatureFromURL, verifyBodyAuth, verifyURLAuth } from '../../lib/http-server/common.js';
+import { assertUserInput, parseSignatureFromURL, verifyBodyAuth, verifyURLAuth } from '../../lib/http-server/common.js';
 import type { RequestAuthContext } from '../../lib/http-server/request-signing.js';
 import { arrayBufferLikeToBuffer, Buffer } from '../../lib/utils/buffer.js';
 import { requiresValidation, findMatchingValidators } from './lib/validators.js';
@@ -699,7 +699,7 @@ export class KeetaNetStorageAnchorHTTPServer extends KeetaAnchorMetadataServer<N
 		// PUT /api/metadata/* - Update object metadata without re-uploading data
 		routes['PUT /api/metadata/**'] = async function(params, postData, _headers, url) {
 			const objectPath = extractObjectPath(params);
-			const request = assertKeetaStorageAnchorUpdateMetadataRequest(postData);
+			const request = assertUserInput(assertKeetaStorageAnchorUpdateMetadataRequest, postData);
 
 			const signable = getKeetaStorageAnchorUpdateMetadataRequestSigningData({
 				path: objectPath,
@@ -737,7 +737,7 @@ export class KeetaNetStorageAnchorHTTPServer extends KeetaAnchorMetadataServer<N
 
 		// POST /api/search - Search for objects
 		routes['POST /api/search'] = async function(_params, postData, _headers, url) {
-			const request = assertKeetaStorageAnchorSearchRequest(postData);
+			const request = assertUserInput(assertKeetaStorageAnchorSearchRequest, postData);
 			const account = await verifyBodyAuth(requestAuthContext('POST', url, postData), request, getKeetaStorageAnchorSearchRequestSigningData, requireCertificateChain);
 			const accountPubKey = account.publicKeyString.get();
 
