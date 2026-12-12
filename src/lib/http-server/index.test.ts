@@ -972,7 +972,7 @@ test('body limit: a route without its own limit refuses a JSON body over 1 MiB',
 	expect(small).toBe(200);
 }, 30000);
 
-test('signed requests: a malformed signature or timestamp is a user error', async function() {
+test('signed requests: a malformed account, signature or timestamp is a user error', async function() {
 	const assertSignedBody = createAssert<{ account: string; signed?: unknown; }>();
 
 	await using server = new (class extends HTTPServer.KeetaNetAnchorHTTPServer<HTTPServer.KeetaAnchorHTTPServerConfig> {
@@ -1000,9 +1000,9 @@ test('signed requests: a malformed signature or timestamp is a user error', asyn
 	const account = KeetaNetLib.Account.fromSeed(KeetaNetLib.Account.generateRandomSeed(), 0);
 	const wrongSignature = Buffer.alloc(64, 7).toString('base64');
 
-	async function sendBody(change: (signed: { [key: string]: string; }) => void): Promise<{ status: number; body: unknown; }> {
+	async function sendBody(change: (signed: { [key: string]: string; }) => void, bodyAccount: string = account.publicKeyString.get()): Promise<{ status: number; body: unknown; }> {
 		const url = new URL('/api/signed-body', server.url);
-		const body = { account: account.publicKeyString.get() };
+		const body = { account: bodyAccount };
 		const signed: { [key: string]: string; } = { ...await signRequest(account, { method: 'POST', url, body }, [ 'op' ]) };
 		change(signed);
 
@@ -1058,4 +1058,12 @@ test('signed requests: a malformed signature or timestamp is a user error', asyn
 		url.searchParams.set('signed.timestamp', 'garbage');
 	})).toMatchObject({ status: 400, body: { ok: false, error: 'Invalid signature' }});
 
+	/* An account that is an identifier address, or not an account at all */
+	const tokenAddress = account.generateIdentifier(KeetaNetLib.Account.AccountKeyAlgorithm.TOKEN, undefined, 0).publicKeyString.get();
+	for (const accountString of [ tokenAddress, 'not-an-account' ]) {
+		expect(await sendBody(function() { /* unchanged */ }, accountString)).toMatchObject({ status: 400, body: { ok: false, error: 'Invalid account public key' }});
+		expect(await sendURL(function(url) {
+			url.searchParams.set('account', accountString);
+		})).toMatchObject({ status: 400, body: { ok: false, error: 'Invalid account public key' }});
+	}
 }, 30000);

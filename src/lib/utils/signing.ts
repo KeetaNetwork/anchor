@@ -286,8 +286,11 @@ export async function VerifySignedData(
 	const timestampString = signed.timestamp;
 	const signatureBuffer = Buffer.from(signed.signature, 'base64');
 
-	/* A signature of the wrong size cannot verify, and account.verify() throws on it */
-	if (account.signatureSize !== null && signatureBuffer.length !== account.signatureSize) {
+	/*
+	 * A signature of the wrong size cannot verify, and account.verify() throws on it;
+	 * an identifier has no signature size and cannot verify anything
+	 */
+	if (signatureBuffer.length !== account.signatureSize) {
 		return(false);
 	}
 

@@ -372,3 +372,28 @@ test('VerifySignedData: a signature of the wrong size or a timestamp that is not
 		expect(await Signing.VerifySignedData(account, data, { ...signed, timestamp })).toBe(false);
 	}
 });
+
+test('VerifySignedData: ECDSA and ed25519 keys verify and an identifier resolves false', async function() {
+	const seed = KeetaNetLib.Account.generateRandomSeed();
+	const data = [ 'test-data' ];
+
+	for (const keyKind of [
+		KeetaNetLib.Account.AccountKeyAlgorithm.ECDSA_SECP256K1,
+		KeetaNetLib.Account.AccountKeyAlgorithm.ECDSA_SECP256R1,
+		KeetaNetLib.Account.AccountKeyAlgorithm.ECDSA_SECP384R1,
+		KeetaNetLib.Account.AccountKeyAlgorithm.ED25519
+	] as const) {
+		const account = KeetaNetLib.Account.fromSeed(seed, 0, keyKind);
+		const signed = await Signing.SignData(account, data);
+		const verifier = KeetaNetLib.Account.fromPublicKeyString(account.publicKeyString.get());
+
+		expect(await Signing.VerifySignedData(verifier, data, signed)).toBe(true);
+	}
+
+	const owner = KeetaNetLib.Account.fromSeed(seed, 0);
+	const signed = await Signing.SignData(owner, data);
+	const token = owner.generateIdentifier(KeetaNetLib.Account.AccountKeyAlgorithm.TOKEN, undefined, 0);
+	const identifier = KeetaNetLib.Account.fromPublicKeyString(token.publicKeyString.get());
+
+	expect(await Signing.VerifySignedData(identifier, data, signed)).toBe(false);
+});
