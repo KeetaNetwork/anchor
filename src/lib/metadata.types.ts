@@ -2,6 +2,7 @@ import { assertClientRenderableContentType } from "./metadata.types.generated.js
 import type { HTTPSignedField } from "./http-server/common.js";
 import type { Logger } from "./log/index.js";
 import type { ToValuizable } from "./resolver.js";
+import { validateURL } from "./utils/url.js";
 
 
 /**
@@ -36,6 +37,15 @@ export type AnchorMetadataLegalAnchorDetails = {
 
 export interface AnchorMetadataLegalField {
 	anchorDetails?: AnchorMetadataLegalAnchorDetails;
+
+	/**
+	 * Standard support URL the anchor exposes so a client (e.g. a wallet)
+	 * can offer the user a way to request help, for example when an
+	 * operation errors. When present it MUST be a well-formed `https:` URL.
+	 * This is part of the signed `legal` field, so it is covered by the
+	 * service metadata signature.
+	 */
+	supportURL?: string;
 
 	disclaimers?: {
 		purpose: 'general';
@@ -72,6 +82,29 @@ export type SharedAnchorCallerCertificateRequirementMetadata = {
 	 */
 	acceptedIssuerDNs?: { name: string; value: string }[][];
 };
+
+/**
+ * Validates that `value` is a well-formed `https:` support URL and returns
+ * it unchanged. Any other protocol (for example `http:`, `javascript:` or
+ * `data:`) is rejected so a client never surfaces an unsafe support link.
+ */
+export function assertSupportURL(value: string): string {
+	const parsed = validateURL(value);
+
+	if (parsed.protocol !== 'https:') {
+		throw(new Error(`Invalid supportURL protocol: ${parsed.protocol} (expected https:)`));
+	}
+
+	if (parsed.username !== '' || parsed.password !== '') {
+		throw(new Error('Invalid supportURL: must not contain credentials'));
+	}
+
+	if (parsed.host === '') {
+		throw(new Error('Invalid supportURL: missing host'));
+	}
+
+	return(value);
+}
 
 async function resolveClientRenderableContent(content: ToValuizable<ClientRenderableContent>): Promise<ClientRenderableContent> {
 	const resolved = await content('object');
@@ -135,6 +168,16 @@ export async function resolveSharedAnchorMetadataLegalExtension(metadata: ToValu
 
 	const anchorDetails = await resolveAnchorDetails(resolvedField.anchorDetails, options);
 
+	let supportURL: string | undefined;
+	const resolvedSupportURL = await resolvedField.supportURL?.('string');
+	if (resolvedSupportURL !== undefined) {
+		try {
+			supportURL = assertSupportURL(resolvedSupportURL);
+		} catch (error) {
+			options.logger?.warn('resolveSharedAnchorMetadataLegalExtension', 'Ignoring invalid supportURL', error);
+		}
+	}
+
 	const disclaimers = await (async (): Promise<AnchorMetadataLegalField['disclaimers']> => {
 		const resolvedDisclaimers = await resolvedField.disclaimers?.('array');
 		if (!resolvedDisclaimers) {
@@ -172,6 +215,7 @@ export async function resolveSharedAnchorMetadataLegalExtension(metadata: ToValu
 	return({
 		legal: {
 			...(anchorDetails !== undefined ? { anchorDetails } : {}),
+			...(supportURL !== undefined ? { supportURL } : {}),
 			disclaimers
 		}
 	});
