@@ -1212,9 +1212,9 @@ export abstract class KeetaAnchorQueueRunner<UserRequest = unknown, UserResult =
 				}
 
 				/*
-				 * Log an info-level log when we start and finish processing an entry
+				 * Log a debug-level log when we start and finish processing an entry
 				 */
-				logger?.info(`Processing entry request with id ${String(entry.id)}`);
+				logger?.debug(`Processing entry request with id ${String(entry.id)}`);
 
 				/*
 				 * Process the entry with a timeout, if the timeout is reached
@@ -1273,7 +1273,7 @@ export abstract class KeetaAnchorQueueRunner<UserRequest = unknown, UserResult =
 				by = undefined;
 			}
 
-			logger?.info(`Finished processing entry request with id ${String(entry.id)} with new status`, setEntryStatus.status);
+			logger?.debug(`Finished processing entry request with id ${String(entry.id)} with new status`, setEntryStatus.status);
 
 			let encodedOutput: QueueResult | null | undefined;
 			if (setEntryStatus.output !== undefined) {
