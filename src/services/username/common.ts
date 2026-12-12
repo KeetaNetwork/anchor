@@ -12,6 +12,8 @@ export {
 	isKeetaUsernameAnchorClaimResponseJSON,
 	isKeetaUsernameAnchorReleaseResponseJSON,
 	isKeetaUsernameAnchorSearchResponseJSON,
+	isKeetaUsernameAnchorListResponseJSON,
+	isKeetaUsernameAnchorChangesResponseJSON,
 	isKeetaNetPublicKeyString,
 	assertKeetaUsernameAnchorClaimRequestJSON,
 	assertKeetaUsernameAnchorReleaseRequestJSON
@@ -20,6 +22,8 @@ export {
 export const USERNAME_DELIMITER = '$';
 export const USERNAME_MIN_LENGTH = 1;
 export const USERNAME_MAX_LENGTH = 256;
+export const USERNAME_MAX_PAGE_SIZE = 1000;
+export const USERNAME_CURSOR_MAX_LENGTH = 1024;
 
 export type UsernameValidationReason = 'length' | 'latin1';
 
@@ -120,6 +124,52 @@ export type KeetaUsernameAnchorSearchResponse = ({
 })
 
 export type KeetaUsernameAnchorSearchResponseJSON = ToJSONSerializable<KeetaUsernameAnchorSearchResponse>;
+
+export interface KeetaUsernameAnchorPageRequestParameters {
+	cursor?: string;
+	limit?: number;
+}
+
+/**
+ * A change to a username: `claim` means the name is now held by `account`,
+ * `release` means nobody holds it
+ */
+export type KeetaUsernameAnchorUsernameChange = {
+	id: string;
+	/* Date and time the provider applied the change, in ISO 8601 format */
+	timestamp: string;
+	username: string;
+} & ({
+	type: 'claim';
+	account: KeetaNetAccount;
+} | {
+	type: 'release';
+});
+
+export type KeetaUsernameAnchorUsernameChangeJSON = ToJSONSerializable<KeetaUsernameAnchorUsernameChange>;
+
+export type KeetaUsernameAnchorListResponse = ({
+	ok: true;
+	results: KeetaUsernameAnchorUsernameWithAccount[];
+	nextCursor?: string;
+	changesCursor?: string;
+}) | ({
+	ok: false;
+	error: string;
+});
+
+export type KeetaUsernameAnchorListResponseJSON = ToJSONSerializable<KeetaUsernameAnchorListResponse>;
+
+export type KeetaUsernameAnchorChangesResponse = ({
+	ok: true;
+	changes: KeetaUsernameAnchorUsernameChange[];
+	nextCursor: string;
+}) | ({
+	ok: false;
+	error: string;
+});
+
+export type KeetaUsernameAnchorChangesResponseJSON = ToJSONSerializable<KeetaUsernameAnchorChangesResponse>;
 
 export type KeetaUsernameAnchorResolveResponse = ({
 	ok: true;
@@ -393,12 +443,48 @@ class KeetaUsernameAnchorUserNotFoundError extends KeetaAnchorUserError implemen
 	}
 }
 
+/**
+ * The provider no longer keeps the position a `list` or `changes` cursor
+ * points to. A caller that keeps a copy of the names discards it and reads
+ * `list` again; the changes from the gap are lost to it.
+ */
+class KeetaUsernameAnchorCursorExpiredError extends KeetaAnchorUserError {
+	static override readonly name: string = 'KeetaUsernameAnchorCursorExpiredError';
+	private readonly KeetaUsernameAnchorCursorExpiredErrorObjectTypeID!: string;
+	private static readonly KeetaUsernameAnchorCursorExpiredErrorObjectTypeID = '438f78b9-ae89-40eb-8512-cf8d231ee195';
+	override readonly logLevel = 'INFO';
+
+	constructor(message?: string) {
+		super(message ?? 'Cursor has expired');
+		this.statusCode = 410;
+
+		Object.defineProperty(this, 'KeetaUsernameAnchorCursorExpiredErrorObjectTypeID', {
+			value: KeetaUsernameAnchorCursorExpiredError.KeetaUsernameAnchorCursorExpiredErrorObjectTypeID,
+			enumerable: false
+		});
+	}
+
+	static isInstance(input: unknown): input is KeetaUsernameAnchorCursorExpiredError {
+		return(this.hasPropWithValue(input, 'KeetaUsernameAnchorCursorExpiredErrorObjectTypeID', KeetaUsernameAnchorCursorExpiredError.KeetaUsernameAnchorCursorExpiredErrorObjectTypeID));
+	}
+
+	static async fromJSON(input: unknown): Promise<KeetaUsernameAnchorCursorExpiredError> {
+		const { message, other } = this.extractErrorProperties(input, this);
+
+		const error = new this(message);
+		error.restoreFromJSON(other);
+		return(error);
+	}
+}
+
 export const Errors: {
 	UsernameAlreadyTaken: typeof KeetaUsernameAnchorUsernameAlreadyTakenError;
 	UserNotFound: typeof KeetaUsernameAnchorUserNotFoundError;
 	CertificateRequired: typeof KeetaAnchorCertificateRequiredError;
+	CursorExpired: typeof KeetaUsernameAnchorCursorExpiredError;
 } = {
 	UsernameAlreadyTaken: KeetaUsernameAnchorUsernameAlreadyTakenError,
 	UserNotFound: KeetaUsernameAnchorUserNotFoundError,
-	CertificateRequired: KeetaAnchorCertificateRequiredError
+	CertificateRequired: KeetaAnchorCertificateRequiredError,
+	CursorExpired: KeetaUsernameAnchorCursorExpiredError
 };

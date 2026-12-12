@@ -4,6 +4,7 @@ import {
 	formatGloballyIdentifiableUsername,
 	parseGloballyIdentifiableUsername
 } from './common.js';
+import { KeetaAnchorError } from '../../lib/error.js';
 
 describe('username common helpers', () => {
 	test('format and parse round trip', () => {
@@ -51,5 +52,22 @@ describe('username common helpers', () => {
 		expect(restored.message).toBe('Try a different username');
 		expect(Errors.UsernameAlreadyTaken.isInstance(restored)).toBe(true);
 		expect(restored.username).toBe(takenUsername);
+	});
+
+	test('cursor expired error survives a JSON round trip', async () => {
+		const error = new Errors.CursorExpired('Read the list again');
+		const json = error.toJSON();
+		const restored = await Errors.CursorExpired.fromJSON(json);
+
+		expect(json.name).toBe('KeetaUsernameAnchorCursorExpiredError');
+		expect(json.error).toBe('Read the list again');
+		expect(restored).toBeInstanceOf(Errors.CursorExpired);
+		expect(restored.message).toBe('Read the list again');
+		expect(restored.statusCode).toBe(410);
+		expect(Errors.CursorExpired.isInstance(restored)).toBe(true);
+		expect(Errors.UsernameAlreadyTaken.isInstance(restored)).toBe(false);
+
+		/* The base class finds the error class by its name */
+		expect(Errors.CursorExpired.isInstance(await KeetaAnchorError.fromJSON(json))).toBe(true);
 	});
 });

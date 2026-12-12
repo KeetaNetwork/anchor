@@ -237,6 +237,10 @@ type ServiceMetadata = {
 					claim?: ServiceMetadataEndpoint;
 					release?: ServiceMetadataEndpoint;
 					search?: ServiceMetadataEndpoint;
+					/** List the usernames which exist now (optional, offered with `changes`) */
+					list?: ServiceMetadataEndpoint;
+					/** List the changes to usernames after a cursor (optional, offered with `list`) */
+					changes?: ServiceMetadataEndpoint;
 				};
 
 				/**

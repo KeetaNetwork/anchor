@@ -9,7 +9,12 @@ import type {
 	KeetaUsernameAnchorSearchRequestParameters,
 	KeetaUsernameAnchorUsernameWithAccount,
 	KeetaUsernameAnchorSearchResponseJSON,
-	KeetaUsernameAnchorClaimContext
+	KeetaUsernameAnchorClaimContext,
+	KeetaUsernameAnchorUsernameChange,
+	KeetaUsernameAnchorUsernameChangeJSON,
+	KeetaUsernameAnchorListResponseJSON,
+	KeetaUsernameAnchorChangesResponseJSON,
+	KeetaUsernameAnchorPageRequestParameters
 } from './common.js';
 import {
 	getUsernameClaimSignable,
@@ -17,7 +22,9 @@ import {
 	Errors,
 	isKeetaNetPublicKeyString,
 	getUsernameTransferSignable,
-	getUsernameReleaseSignable
+	getUsernameReleaseSignable,
+	USERNAME_MAX_PAGE_SIZE,
+	USERNAME_CURSOR_MAX_LENGTH
 } from './common.js';
 import {
 	assertKeetaUsernameAnchorClaimRequestJSON,
@@ -46,8 +53,21 @@ function normalizeUsernamePattern(pattern: string | RegExp): RegExp {
 	return(new RegExp(pattern.source));
 }
 
+/**
+ * A cursor from a `list` or `changes` handler must be one the server
+ * accepts back in a later request
+ */
+function assertHandlerCursorValid(cursor: string | undefined, name: string): asserts cursor is string {
+	if (typeof cursor !== 'string' || cursor.length === 0 || cursor.length > USERNAME_CURSOR_MAX_LENGTH) {
+		throw(new Error(`internal: Handler returned an invalid ${name}`));
+	}
+}
+
 type ClaimHandlerResponse = { ok: true; } | { ok: false; taken?: false; } | { ok: false; taken: true; };
 type SearchHandlerResponse = { results: KeetaUsernameAnchorUsernameWithAccount[] };
+type PageHandlerRequest = KeetaUsernameAnchorPageRequestParameters & { limit: number; };
+type ListHandlerResponse = { results: KeetaUsernameAnchorUsernameWithAccount[]; nextCursor?: string; changesCursor?: string; };
+type ChangesHandlerResponse = { changes: KeetaUsernameAnchorUsernameChange[]; nextCursor: string; };
 
 export interface KeetaAnchorUsernameServerConfig extends KeetaAnchorMetadataServerConfig {
 	homepage?: string | (() => Promise<string> | string);
@@ -59,6 +79,37 @@ export interface KeetaAnchorUsernameServerConfig extends KeetaAnchorMetadataServ
 		claim?: ((input: KeetaUsernameAnchorClaimContext) => Promise<ClaimHandlerResponse>);
 
 		search?: ((input: KeetaUsernameAnchorSearchRequestParameters) => Promise<SearchHandlerResponse>);
+
+		/**
+		 * List the usernames which exist now, at most `limit` per page.
+		 * Set together with `changes`, or leave both out. For both,
+		 * `cursor` is untrusted input: throw `Errors.CursorExpired` for
+		 * a cursor the provider no longer keeps.
+		 *
+		 * The first page (no `cursor`) returns `changesCursor`, a
+		 * position in the change log taken before the page is read.
+		 * `nextCursor` continues after the last key of the page, such
+		 * as its last username, and not at an offset, also when that
+		 * name is gone by then. No page shows state older than the
+		 * first page's `changesCursor`, and the cursors of one read stay
+		 * valid for a fixed time chosen by the provider.
+		 */
+		list?: ((input: PageHandlerRequest) => Promise<ListHandlerResponse>);
+
+		/**
+		 * List the changes to usernames after `cursor`, at most `limit`
+		 * per page, in the order the provider applied them, starting at
+		 * the oldest change still kept when there is no `cursor`. Nothing
+		 * is skipped or repeated, also when changes share a timestamp.
+		 * With nothing new, return an empty page and a `nextCursor` to
+		 * poll from.
+		 *
+		 * There is one entry per name whose holder changed: `claim` with
+		 * the new holder, or `release` when nobody holds the name. A
+		 * transfer is one `claim` entry. `id` is unique per provider and
+		 * `timestamp` is in ISO 8601 format.
+		 */
+		changes?: ((input: PageHandlerRequest) => Promise<ChangesHandlerResponse>);
 	};
 	routes?: Routes;
 	usernamePattern?: string | RegExp;
@@ -79,6 +130,10 @@ export class KeetaNetUsernameAnchorHTTPServer extends KeetaAnchorMetadataServer<
 		if (config.usernamePattern !== undefined) {
 			this.#usernamePattern = normalizeUsernamePattern(config.usernamePattern);
 		}
+
+		if ((config.usernames.list === undefined) !== (config.usernames.changes === undefined)) {
+			throw(new Error('usernames.list and usernames.changes must be set together'));
+		}
 	}
 
 	#assertProviderIssuedNameValid(username: string, fieldPath = 'username'): void {
@@ -86,6 +141,50 @@ export class KeetaNetUsernameAnchorHTTPServer extends KeetaAnchorMetadataServer<
 			pattern: this.#usernamePattern,
 			fieldPath: fieldPath
 		});
+	}
+
+	/**
+	 * Read `cursor` and `limit` of a `list` or `changes` request, and
+	 * lower `limit` to the maximum page size
+	 */
+	#parsePageRequest(url: URL): PageHandlerRequest {
+		const request: PageHandlerRequest = { limit: USERNAME_MAX_PAGE_SIZE };
+
+		const limitParameter = url.searchParams.get('limit');
+		if (limitParameter !== null) {
+			const limit = Number(limitParameter);
+			if (!/^[0-9]+$/.test(limitParameter) || limit < 1) {
+				throw(new KeetaAnchorUserValidationError({
+					fields: [
+						{
+							path: 'limit',
+							message: 'limit parameter must be a positive decimal integer',
+							receivedValue: limitParameter
+						}
+					]
+				}));
+			}
+
+			request.limit = Math.min(limit, USERNAME_MAX_PAGE_SIZE);
+		}
+
+		const cursorParameter = url.searchParams.get('cursor');
+		if (cursorParameter !== null) {
+			if (cursorParameter.length === 0 || cursorParameter.length > USERNAME_CURSOR_MAX_LENGTH) {
+				throw(new KeetaAnchorUserValidationError({
+					fields: [
+						{
+							path: 'cursor',
+							message: `cursor parameter must be between 1-${USERNAME_CURSOR_MAX_LENGTH} characters`
+						}
+					]
+				}));
+			}
+
+			request.cursor = cursorParameter;
+		}
+
+		return(request);
 	}
 
 	protected async initRoutes(config: KeetaAnchorUsernameServerConfig): Promise<KeetaAnchorHTTPServer.Routes> {
@@ -303,6 +402,89 @@ export class KeetaNetUsernameAnchorHTTPServer extends KeetaAnchorMetadataServer<
 			};
 		}
 
+		const listHandler = this.usernames.list;
+		if (listHandler) {
+			routes['GET /api/list'] = async (_ignore_params, _ignore_body, _ignore_headers, url) => {
+				const request = this.#parsePageRequest(url);
+				const listResponse = await listHandler({ ...request });
+
+				if (listResponse.results.length > request.limit) {
+					throw(new Error('internal: List handler returned more results than the limit'));
+				}
+
+				if (listResponse.nextCursor !== undefined && listResponse.nextCursor === request.cursor) {
+					throw(new Error('internal: List handler returned the requested cursor as nextCursor'));
+				}
+
+				const formatted: KeetaUsernameAnchorListResponseJSON = {
+					ok: true,
+					results: listResponse.results.map(function(result) {
+						return({
+							username: result.username,
+							account: result.account.publicKeyString.get()
+						});
+					})
+				};
+
+				if (listResponse.nextCursor !== undefined) {
+					assertHandlerCursorValid(listResponse.nextCursor, 'nextCursor');
+					formatted.nextCursor = listResponse.nextCursor;
+				}
+
+				/* Only the first page carries `changesCursor` */
+				if (request.cursor === undefined) {
+					assertHandlerCursorValid(listResponse.changesCursor, 'changesCursor');
+					formatted.changesCursor = listResponse.changesCursor;
+				}
+
+				return({
+					output: JSON.stringify(formatted),
+					contentType: 'application/json',
+					headers: { 'Cache-Control': 'no-store' }
+				});
+			};
+		}
+
+		const changesHandler = this.usernames.changes;
+		if (changesHandler) {
+			routes['GET /api/changes'] = async (_ignore_params, _ignore_body, _ignore_headers, url) => {
+				const request = this.#parsePageRequest(url);
+				const changesResponse = await changesHandler({ ...request });
+
+				if (changesResponse.changes.length > request.limit) {
+					throw(new Error('internal: Changes handler returned more changes than the limit'));
+				}
+
+				assertHandlerCursorValid(changesResponse.nextCursor, 'nextCursor');
+
+				/* An empty page may return the requested cursor again */
+				if (changesResponse.changes.length > 0 && changesResponse.nextCursor === request.cursor) {
+					throw(new Error('internal: Changes handler returned the requested cursor as nextCursor'));
+				}
+
+				const formatted: KeetaUsernameAnchorChangesResponseJSON = {
+					ok: true,
+					changes: changesResponse.changes.map(function(change): KeetaUsernameAnchorUsernameChangeJSON {
+						const common = { id: change.id, timestamp: change.timestamp, username: change.username };
+						if (change.type === 'claim') {
+							return({ ...common, type: 'claim', account: change.account.publicKeyString.get() });
+						} else if (change.type === 'release') {
+							return({ ...common, type: 'release' });
+						}
+
+						throw(new Error('internal: Changes handler returned an invalid change type'));
+					}),
+					nextCursor: changesResponse.nextCursor
+				};
+
+				return({
+					output: JSON.stringify(formatted),
+					contentType: 'application/json',
+					headers: { 'Cache-Control': 'no-store' }
+				});
+			};
+		}
+
 
 		return(routes);
 	}
@@ -334,6 +516,14 @@ export class KeetaNetUsernameAnchorHTTPServer extends KeetaAnchorMetadataServer<
 
 		if (this.usernames.search) {
 			operations.search = { url: (new URL('/api/search', this.url)).toString() };
+		}
+
+		if (this.usernames.list) {
+			operations.list = { url: (new URL('/api/list', this.url)).toString() };
+		}
+
+		if (this.usernames.changes) {
+			operations.changes = { url: (new URL('/api/changes', this.url)).toString() };
 		}
 
 		return({

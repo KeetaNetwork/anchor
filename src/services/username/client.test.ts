@@ -1,10 +1,10 @@
-import { expect, test } from 'vitest';
+import { expect, test, vi } from 'vitest';
 import { KeetaNet } from '../../client/index.js';
 import type { KeetaUsernameAnchorUsernameWithAccountAndProvider } from './client.js';
 import KeetaUsernameAnchorClient from './client.js';
 import { KeetaNetUsernameAnchorHTTPServer } from './server.js';
-import type { KeetaUsernameAnchorUsernameWithAccount, KeetaUsernameAnchorSearchRequestParameters } from './common.js';
-import { formatGloballyIdentifiableUsername, Errors, USERNAME_MAX_LENGTH } from './common.js';
+import type { KeetaUsernameAnchorUsernameWithAccount, KeetaUsernameAnchorSearchRequestParameters, KeetaUsernameAnchorUsernameChange, KeetaUsernameAnchorPageRequestParameters } from './common.js';
+import { formatGloballyIdentifiableUsername, Errors, USERNAME_MAX_LENGTH, USERNAME_CURSOR_MAX_LENGTH } from './common.js';
 import { createNodeAndClient } from '../../lib/utils/tests/node.js';
 import { buildCert, buildChain } from '../../lib/utils/tests/certificates.js';
 import { KeetaAnchorUserValidationError } from '../../lib/error.js';
@@ -192,6 +192,10 @@ test('username client resolves accounts through resolver', async () => {
 
 	const provider = asNonNull(await usernameClient.getProvider(providerID));
 	const secondaryProvider = asNonNull(await usernameClient.getProvider(secondaryProviderID));
+
+	/* Neither server offers list and changes */
+	await expect(secondaryProvider.listUsernames()).rejects.toThrow(/does not support list operation/);
+	await expect(secondaryProvider.getUsernameChanges()).rejects.toThrow(/does not support changes operation/);
 
 	for (const username of [aliceUsername, davidUsername, transferUsername]) {
 		expect(await usernameClient.search({ search: username })).toEqual({ results: [] });
@@ -405,6 +409,200 @@ test('username client resolves accounts through resolver', async () => {
 
 			}
 		}
+	}
+}, 20_000);
+
+test('username client lists usernames and follows changes page by page', async () => {
+	const providerAccount = KeetaNet.lib.Account.fromSeed(KeetaNet.lib.Account.generateRandomSeed(), 0);
+	await using nodeAndClient = await createNodeAndClient(providerAccount);
+	const client = nodeAndClient.userClient;
+
+	const providerID = 'username-provider-paged';
+	const aliceAccount = KeetaNet.lib.Account.fromSeed(KeetaNet.lib.Account.generateRandomSeed(), 0);
+	const bobAccount = KeetaNet.lib.Account.fromSeed(KeetaNet.lib.Account.generateRandomSeed(), 0);
+	const changeLog: KeetaUsernameAnchorUsernameChange[] = [
+		{ id: '1', timestamp: '2026-01-01T00:00:00.000Z', username: 'alice', type: 'claim', account: aliceAccount },
+		{ id: '2', timestamp: '2026-01-01T00:00:01.000Z', username: 'alice', type: 'release' }
+	];
+	const listInputs: KeetaUsernameAnchorPageRequestParameters[] = [];
+
+	await using server = new KeetaNetUsernameAnchorHTTPServer({
+		logger: logger,
+		usernamePattern: '^[a-z]+$',
+		usernames: {
+			async resolveUsername() { return(null); },
+			async resolveAccount() { return(null); },
+			async list(input) {
+				listInputs.push(input);
+				if (input.cursor === undefined) {
+					return({ results: [{ username: 'alice', account: aliceAccount }, { username: 'bob', account: bobAccount }], nextCursor: 'bob', changesCursor: '0' });
+				}
+
+				return({ results: [{ username: 'carol', account: bobAccount }] });
+			},
+			async changes({ cursor }) {
+				if (cursor === 'expired') {
+					throw(new Errors.CursorExpired());
+				}
+
+				return({ changes: cursor === '0' ? changeLog : [], nextCursor: '2' });
+			}
+		}
+	});
+
+	await server.start();
+
+	await client.setInfo({
+		description: 'Username Provider',
+		name: 'USER',
+		metadata: Resolver.Metadata.formatMetadata({
+			version: 1,
+			currencyMap: {},
+			services: { username: { [providerID]: await server.serviceMetadata() }}
+		})
+	});
+
+	const usernameClient = new KeetaUsernameAnchorClient(client, { root: providerAccount, logger: logger });
+	const provider = asNonNull(await usernameClient.getProvider(providerID));
+
+	const firstPage = await provider.listUsernames({ limit: 2 });
+	expect(firstPage.results.map(function(entry) {
+		return([entry.username, entry.account.publicKeyString.get(), entry.providerID, entry.globallyIdentifiableUsername]);
+	})).toEqual([
+		['alice', aliceAccount.publicKeyString.get(), provider.providerID, formatGloballyIdentifiableUsername('alice', providerID)],
+		['bob', bobAccount.publicKeyString.get(), provider.providerID, formatGloballyIdentifiableUsername('bob', providerID)]
+	]);
+	expect(firstPage.nextCursor).toBe('bob');
+	expect(firstPage.changesCursor).toBe('0');
+
+	const lastPage = await provider.listUsernames({ cursor: asNonNull(firstPage.nextCursor), limit: 2 });
+	expect(lastPage.results.map(function(entry) {
+		return(entry.username);
+	})).toEqual(['carol']);
+	expect(lastPage).not.toHaveProperty('nextCursor');
+	expect(lastPage).not.toHaveProperty('changesCursor');
+	expect(listInputs).toEqual([{ limit: 2 }, { cursor: 'bob', limit: 2 }]);
+
+	/*
+	 * Continue from changesCursor of the list, then poll with nothing new
+	 */
+	const changesPage = await provider.getUsernameChanges({ cursor: asNonNull(firstPage.changesCursor) });
+	const [claim, release] = changesPage.changes;
+	if (changesPage.changes.length !== 2 || claim?.type !== 'claim' || release?.type !== 'release') {
+		throw(new Error('expected a claim and a release'));
+	}
+	expect(claim.account.comparePublicKey(aliceAccount)).toBe(true);
+	expect(claim.globallyIdentifiableUsername).toBe(formatGloballyIdentifiableUsername('alice', providerID));
+	expect(release).not.toHaveProperty('account');
+	expect(changesPage.nextCursor).toBe('2');
+
+	expect(await provider.getUsernameChanges({ cursor: changesPage.nextCursor })).toEqual({ changes: [], nextCursor: '2' });
+	await expect(provider.getUsernameChanges({ cursor: 'expired' })).rejects.toBeInstanceOf(Errors.CursorExpired);
+
+	/*
+	 * Invalid parameters are refused before a request is sent
+	 */
+	const invalidParameters: KeetaUsernameAnchorPageRequestParameters[] = [
+		{ limit: 0 },
+		{ cursor: '' },
+		{ cursor: 'a'.repeat(USERNAME_CURSOR_MAX_LENGTH + 1) },
+		// eslint-disable-next-line @typescript-eslint/consistent-type-assertions
+		{ cursor: 5 } as unknown as KeetaUsernameAnchorPageRequestParameters
+	];
+	const fetchSpy = vi.spyOn(globalThis, 'fetch');
+	/* Only requests to the provider count, the node may be fetched from as well */
+	function providerRequests() {
+		return(fetchSpy.mock.calls.filter(function([input]) {
+			return((input instanceof Request ? input.url : input.toString()).startsWith(server.url));
+		}));
+	}
+	try {
+		for (const parameters of invalidParameters) {
+			await expect(provider.listUsernames(parameters)).rejects.toBeInstanceOf(KeetaAnchorUserValidationError);
+			await expect(provider.getUsernameChanges(parameters)).rejects.toBeInstanceOf(KeetaAnchorUserValidationError);
+		}
+		expect(providerRequests()).toHaveLength(0);
+
+		await provider.listUsernames();
+		expect(providerRequests()).toHaveLength(1);
+	} finally {
+		fetchSpy.mockRestore();
+	}
+}, 20_000);
+
+test('username client refuses invalid list and changes responses', async () => {
+	const providerAccount = KeetaNet.lib.Account.fromSeed(KeetaNet.lib.Account.generateRandomSeed(), 0);
+	await using nodeAndClient = await createNodeAndClient(providerAccount);
+	const client = nodeAndClient.userClient;
+
+	/* No server: the fetch spy below answers the list and changes URLs */
+	const providerID = 'username-provider-checked';
+	const baseURL = 'https://usernames.example.com/api';
+	const operations = { resolve: `${baseURL}/resolve/{toResolve}`, list: `${baseURL}/list`, changes: `${baseURL}/changes` };
+	await client.setInfo({
+		description: 'Username Provider',
+		name: 'USER',
+		metadata: Resolver.Metadata.formatMetadata({
+			version: 1,
+			currencyMap: {},
+			services: { username: { [providerID]: { operations, usernamePattern: '^[a-z]+$' }}}
+		})
+	});
+
+	const usernameClient = new KeetaUsernameAnchorClient(client, { root: providerAccount, logger: logger });
+	const provider = asNonNull(await usernameClient.getProvider(providerID));
+
+	const holder = KeetaNet.lib.Account.fromSeed(KeetaNet.lib.Account.generateRandomSeed(), 0).publicKeyString.get();
+	/* A character in the middle of the key changed, so its checksum fails */
+	const middle = Math.floor(holder.length / 2);
+	const brokenHolder = holder.slice(0, middle) + (holder[middle] === 'a' ? 'b' : 'a') + holder.slice(middle + 1);
+	const alice = { username: 'alice', account: holder };
+	const claim = { id: '1', timestamp: '2026-01-01T00:00:00.000Z', username: 'alice', type: 'claim', account: holder };
+
+	/* The provider's URLs answer with the body under test, other requests pass through */
+	let responseBody: unknown = {};
+	const realFetch = globalThis.fetch;
+	const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async function(input, init) {
+		const url = new URL(input instanceof Request ? input.url : input.toString());
+		if (url.origin === 'https://usernames.example.com') {
+			return(new Response(JSON.stringify(responseBody), { headers: { 'Content-Type': 'application/json' }}));
+		}
+
+		return(await realFetch(input, init));
+	});
+
+	try {
+		const invalidResponses: { operation: 'list' | 'changes'; body: unknown; parameters?: KeetaUsernameAnchorPageRequestParameters; reason?: RegExp | typeof KeetaAnchorUserValidationError; }[] = [
+			{ operation: 'list', body: { ok: true }, reason: /Invalid response from username provider list endpoint/ },
+			{ operation: 'list', body: { ok: true, results: [{ ...alice, username: 'Alice' }], changesCursor: 'c' }, reason: KeetaAnchorUserValidationError },
+			{ operation: 'list', body: { ok: true, results: [{ ...alice, account: brokenHolder }], changesCursor: 'c' }},
+			{ operation: 'list', body: { ok: true, results: [], nextCursor: '', changesCursor: 'c' }, reason: /Invalid nextCursor/ },
+			{ operation: 'list', body: { ok: true, results: [], changesCursor: 'a'.repeat(USERNAME_CURSOR_MAX_LENGTH + 1) }, reason: /Invalid changesCursor/ },
+			{ operation: 'list', body: { ok: true, results: [] }, reason: /Invalid changesCursor/ },
+			{ operation: 'list', body: { ok: true, results: [alice, alice], changesCursor: 'c' }, parameters: { limit: 1 }, reason: /more results than the limit/ },
+			{ operation: 'list', body: { ok: true, results: [], nextCursor: 'x' }, parameters: { cursor: 'x' }, reason: /requested cursor/ },
+			{ operation: 'changes', body: { ok: true, changes: [] }, reason: /Invalid response from username provider changes endpoint/ },
+			{ operation: 'changes', body: { ok: true, changes: [{ ...claim, username: 'Alice' }], nextCursor: 'c' }, reason: KeetaAnchorUserValidationError },
+			{ operation: 'changes', body: { ok: true, changes: [{ ...claim, account: brokenHolder }], nextCursor: 'c' }},
+			{ operation: 'changes', body: { ok: true, changes: [{ ...claim, type: 'transfer' }], nextCursor: 'c' }, reason: /Invalid response from username provider changes endpoint/ },
+			{ operation: 'changes', body: { ok: true, changes: [claim, claim], nextCursor: 'c' }, parameters: { limit: 1 }, reason: /more changes than the limit/ },
+			{ operation: 'changes', body: { ok: true, changes: [claim], nextCursor: 'x' }, parameters: { cursor: 'x' }, reason: /requested cursor/ }
+		];
+
+		for (const { operation, body, parameters, reason } of invalidResponses) {
+			responseBody = body;
+			const request = operation === 'list' ? provider.listUsernames(parameters) : provider.getUsernameChanges(parameters);
+			await expect(request).rejects.toThrow(reason);
+		}
+
+		/* A later page's changesCursor is ignored; an empty changes page may repeat the cursor */
+		responseBody = { ok: true, results: [alice], changesCursor: 'c' };
+		expect(await provider.listUsernames({ cursor: 'aaron' })).not.toHaveProperty('changesCursor');
+
+		responseBody = { ok: true, changes: [], nextCursor: 'x' };
+		expect(await provider.getUsernameChanges({ cursor: 'x' })).toEqual({ changes: [], nextCursor: 'x' });
+	} finally {
+		fetchSpy.mockRestore();
 	}
 }, 20_000);
 
