@@ -1044,6 +1044,47 @@ test('A processor that throws or times out keeps the stored output', async funct
 	expect(aborted?.output).toBe('saved state');
 });
 
+test('Queue Runner logs per-entry processing at debug', async function() {
+	const calls: { level: string; message: string; }[] = [];
+	function record(level: string): (...args: unknown[]) => void {
+		return(function(...args: unknown[]) {
+			calls.push({ level: level, message: args.map(String).join(' ') });
+		});
+	}
+	const testLogger: Logger = {
+		log: record('log'),
+		debug: record('debug'),
+		info: record('info'),
+		warn: record('warn'),
+		error: record('error')
+	};
+
+	await using queue = new KeetaAnchorQueueStorageDriverMemory({
+		id: 'entry-log-level-test',
+		logger: logger
+	});
+
+	await using runner = new KeetaAnchorQueueRunnerJSONConfigProc<{ key: string }, string>({
+		id: 'entry-log-level-test-runner',
+		queue: queue,
+		logger: testLogger,
+		processor: async function() {
+			return({ status: 'completed', output: 'OK' });
+		}
+	});
+
+	const id = await runner.add({ key: 'one' });
+	await runner.run();
+	expect((await runner.get(id))?.status).toBe('completed');
+
+	const entryLevels = calls.filter(function(call) {
+		return(/(Processing|Finished processing) entry request with id/.test(call.message));
+	}).map(function(call) {
+		return(call.level);
+	});
+	expect(entryLevels).toEqual(['debug', 'debug']);
+});
+
 for (const singleWorkerID of [true, false]) {
 	let mode = 'Multiple Workers IDs';
 	let name = 'multiworker';
