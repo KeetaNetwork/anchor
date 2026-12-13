@@ -131,8 +131,16 @@ export interface KeetaUsernameAnchorPageRequestParameters {
 }
 
 /**
- * A change to a username: `claim` means the name is now held by `account`,
- * `release` means nobody holds it
+ * Check that a `list` or `changes` cursor is a string of 1 to
+ * `USERNAME_CURSOR_MAX_LENGTH` characters
+ */
+export function isUsernameCursorValid(cursor: unknown): boolean {
+	return(typeof cursor === 'string' && cursor.length >= 1 && cursor.length <= USERNAME_CURSOR_MAX_LENGTH);
+}
+
+/**
+ * A change to a username. A `claim` means the name is now held by
+ * `account`. A `release` means nobody holds it.
  */
 export type KeetaUsernameAnchorUsernameChange = {
 	id: string;
@@ -446,7 +454,7 @@ class KeetaUsernameAnchorUserNotFoundError extends KeetaAnchorUserError implemen
 /**
  * The provider no longer keeps the position a `list` or `changes` cursor
  * points to. A caller that keeps a copy of the names discards it and reads
- * `list` again; the changes from the gap are lost to it.
+ * `list` again. The changes from the gap are lost to it.
  */
 class KeetaUsernameAnchorCursorExpiredError extends KeetaAnchorUserError {
 	static override readonly name: string = 'KeetaUsernameAnchorCursorExpiredError';

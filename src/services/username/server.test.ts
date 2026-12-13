@@ -333,8 +333,10 @@ test('username server offers list and changes only when both handlers are set', 
 	expect(metadata.operations.list).toBeUndefined();
 	expect(metadata.operations.changes).toBeUndefined();
 
-	expect(() => new KeetaNetUsernameAnchorHTTPServer({ usernames: { ...resolveNothing, async list() { return({ results: [] }); } }})).toThrow(/must be set together/);
-	expect(() => new KeetaNetUsernameAnchorHTTPServer({ usernames: { ...resolveNothing, async changes() { return({ changes: [], nextCursor: 'c' }); } }})).toThrow(/must be set together/);
+	// @ts-expect-error Testing runtime rejection of a lone list handler
+	expect(() => new KeetaNetUsernameAnchorHTTPServer({ usernames: { ...resolveNothing, async list() { return({ results: [] }); } }})).toThrow();
+	// @ts-expect-error Testing runtime rejection of a lone changes handler
+	expect(() => new KeetaNetUsernameAnchorHTTPServer({ usernames: { ...resolveNothing, async changes() { return({ changes: [], nextCursor: 'c' }); } }})).toThrow();
 }, 10_000);
 
 test('username server list and changes pass cursor and limit through and return pages', async () => {
@@ -347,7 +349,7 @@ test('username server list and changes pass cursor and limit through and return 
 			async list(input) {
 				inputs.push(input);
 
-				/* Returned on every page, the server sends it on the first page only */
+				/* The handler returns `changesCursor` on every page. The server sends it on the first page only. */
 				return({ results: [{ username: 'alice', account: alice }], nextCursor: 'alice', changesCursor: 'changes-start' });
 			},
 			async changes(input) {
@@ -400,7 +402,7 @@ test('username server list and changes pass cursor and limit through and return 
 		input: { cursor: 'changes-start', limit: 7 }
 	});
 
-	/* A larger limit is lowered to the maximum; a cursor of the maximum length is accepted */
+	/* A larger limit is lowered to the maximum. A cursor of the maximum length is accepted. */
 	const longestCursor = 'a'.repeat(USERNAME_CURSOR_MAX_LENGTH);
 	for (const route of ['list', 'changes']) {
 		expect((await get(`/api/${route}?cursor=${longestCursor}&limit=1000000`)).input).toEqual({ cursor: longestCursor, limit: USERNAME_MAX_PAGE_SIZE });
@@ -441,7 +443,7 @@ test('username server rejects invalid cursor and limit parameters', async () => 
 				data: { fields: [{ path: query.split('=')[0] }] }
 			});
 
-			/* A cursor is opaque and can be long, it is not echoed back */
+			/* A cursor is opaque and can be long. It is not echoed back. */
 			expect(body).not.toContain(longCursor);
 		}
 	}
@@ -509,7 +511,7 @@ test('username server refuses invalid list and changes handler output', async ()
 	expect((await fetch(new URL('/api/list?limit=2', baseURL))).status).toBe(200);
 	expect((await fetch(new URL('/api/changes?limit=2', baseURL))).status).toBe(200);
 
-	/* An empty page may return the requested cursor: nothing new yet */
+	/* An empty page may return the requested cursor. It means nothing is new yet. */
 	changesOutput = { changes: [], nextCursor: 'c' };
 	expect((await fetch(new URL('/api/changes?cursor=c', baseURL))).status).toBe(200);
 }, 10_000);

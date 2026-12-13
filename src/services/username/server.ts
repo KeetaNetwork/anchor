@@ -23,6 +23,7 @@ import {
 	isKeetaNetPublicKeyString,
 	getUsernameTransferSignable,
 	getUsernameReleaseSignable,
+	isUsernameCursorValid,
 	USERNAME_MAX_PAGE_SIZE,
 	USERNAME_CURSOR_MAX_LENGTH
 } from './common.js';
@@ -58,7 +59,7 @@ function normalizeUsernamePattern(pattern: string | RegExp): RegExp {
  * accepts back in a later request
  */
 function assertHandlerCursorValid(cursor: string | undefined, name: string): asserts cursor is string {
-	if (typeof cursor !== 'string' || cursor.length === 0 || cursor.length > USERNAME_CURSOR_MAX_LENGTH) {
+	if (!isUsernameCursorValid(cursor)) {
 		throw(new Error(`internal: Handler returned an invalid ${name}`));
 	}
 }
@@ -79,38 +80,42 @@ export interface KeetaAnchorUsernameServerConfig extends KeetaAnchorMetadataServ
 		claim?: ((input: KeetaUsernameAnchorClaimContext) => Promise<ClaimHandlerResponse>);
 
 		search?: ((input: KeetaUsernameAnchorSearchRequestParameters) => Promise<SearchHandlerResponse>);
-
+	} & ({
 		/**
 		 * List the usernames which exist now, at most `limit` per page.
-		 * Set together with `changes`, or leave both out. For both,
-		 * `cursor` is untrusted input: throw `Errors.CursorExpired` for
-		 * a cursor the provider no longer keeps.
+		 * This handler and `changes` are set together or left out
+		 * together. For both, `cursor` is untrusted input. Both throw
+		 * `Errors.CursorExpired` for a cursor the provider no longer
+		 * keeps.
 		 *
-		 * The first page (no `cursor`) returns `changesCursor`, a
-		 * position in the change log taken before the page is read.
-		 * `nextCursor` continues after the last key of the page, such
-		 * as its last username, and not at an offset, also when that
-		 * name is gone by then. No page shows state older than the
-		 * first page's `changesCursor`, and the cursors of one read stay
+		 * The first page (no `cursor`) returns `changesCursor`. It is a
+		 * position in the change log, taken before the page is read.
+		 * `nextCursor` continues after the last key of the page, such as
+		 * its last username, and not at an offset. This also holds when
+		 * that name is gone by then. No page shows state older than the
+		 * first page's `changesCursor`. The cursors of one read stay
 		 * valid for a fixed time chosen by the provider.
 		 */
-		list?: ((input: PageHandlerRequest) => Promise<ListHandlerResponse>);
+		list: ((input: PageHandlerRequest) => Promise<ListHandlerResponse>);
 
 		/**
 		 * List the changes to usernames after `cursor`, at most `limit`
-		 * per page, in the order the provider applied them, starting at
-		 * the oldest change still kept when there is no `cursor`. Nothing
-		 * is skipped or repeated, also when changes share a timestamp.
-		 * With nothing new, return an empty page and a `nextCursor` to
-		 * poll from.
+		 * per page, in the order the provider applied them. Without a
+		 * `cursor`, the list starts at the oldest change still kept.
+		 * Nothing is skipped or repeated, also when changes share a
+		 * timestamp. With nothing new, the handler returns an empty page
+		 * and a `nextCursor` to poll from.
 		 *
-		 * There is one entry per name whose holder changed: `claim` with
-		 * the new holder, or `release` when nobody holds the name. A
-		 * transfer is one `claim` entry. `id` is unique per provider and
+		 * There is one entry per name whose holder changed. A `claim`
+		 * names the new holder. A `release` means nobody holds the name.
+		 * A transfer is one `claim` entry. `id` is unique per provider.
 		 * `timestamp` is in ISO 8601 format.
 		 */
-		changes?: ((input: PageHandlerRequest) => Promise<ChangesHandlerResponse>);
-	};
+		changes: ((input: PageHandlerRequest) => Promise<ChangesHandlerResponse>);
+	} | {
+		list?: undefined;
+		changes?: undefined;
+	});
 	routes?: Routes;
 	usernamePattern?: string | RegExp;
 }
@@ -144,8 +149,8 @@ export class KeetaNetUsernameAnchorHTTPServer extends KeetaAnchorMetadataServer<
 	}
 
 	/**
-	 * Read `cursor` and `limit` of a `list` or `changes` request, and
-	 * lower `limit` to the maximum page size
+	 * Read `cursor` and `limit` of a `list` or `changes` request. A larger
+	 * `limit` is lowered to the maximum page size.
 	 */
 	#parsePageRequest(url: URL): PageHandlerRequest {
 		const request: PageHandlerRequest = { limit: USERNAME_MAX_PAGE_SIZE };
@@ -170,7 +175,7 @@ export class KeetaNetUsernameAnchorHTTPServer extends KeetaAnchorMetadataServer<
 
 		const cursorParameter = url.searchParams.get('cursor');
 		if (cursorParameter !== null) {
-			if (cursorParameter.length === 0 || cursorParameter.length > USERNAME_CURSOR_MAX_LENGTH) {
+			if (!isUsernameCursorValid(cursorParameter)) {
 				throw(new KeetaAnchorUserValidationError({
 					fields: [
 						{

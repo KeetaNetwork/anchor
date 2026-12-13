@@ -37,6 +37,8 @@ import {
 	isKeetaUsernameAnchorSearchResponseJSON,
 	isKeetaUsernameAnchorListResponseJSON,
 	isKeetaUsernameAnchorChangesResponseJSON,
+	isUsernameCursorValid,
+	USERNAME_MAX_PAGE_SIZE,
 	USERNAME_CURSOR_MAX_LENGTH
 } from './common.js';
 import type { ExtractOk, HTTPSignedField } from '../../lib/http-server/common.js';
@@ -98,8 +100,8 @@ function validateURL(url: string | undefined): URL {
 	return(new URL(url));
 }
 
-function assertResponseCursorValid(cursor: string | undefined, name: string, required = false): void {
-	if (cursor === undefined ? required : (cursor.length === 0 || cursor.length > USERNAME_CURSOR_MAX_LENGTH)) {
+function assertResponseCursorValid(cursor: string | undefined, name: string): asserts cursor is string {
+	if (!isUsernameCursorValid(cursor)) {
 		throw(new Error(`Invalid ${name} from username provider`));
 	}
 }
@@ -576,8 +578,8 @@ class KeetaUsernameAnchorProvider extends KeetaUsernameAnchorBase {
 	}
 
 	/**
-	 * Check the parameters of a `list` or `changes` request, send it, and
-	 * return the response body
+	 * Send a `list` or `changes` request after checking its parameters.
+	 * Returns the response body.
 	 */
 	async #fetchPage(operationName: 'list' | 'changes', cursor: string | undefined, limit: number | undefined): Promise<unknown> {
 		const endpoint = await this.#getOperation(operationName);
@@ -590,7 +592,7 @@ class KeetaUsernameAnchorProvider extends KeetaUsernameAnchorBase {
 			throw(new KeetaAnchorUserValidationError({ fields: [{ path: 'limit', message: 'limit must be a positive integer', receivedValue: limit }] }));
 		}
 
-		if (cursor !== undefined && (typeof cursor !== 'string' || cursor.length === 0 || cursor.length > USERNAME_CURSOR_MAX_LENGTH)) {
+		if (cursor !== undefined && !isUsernameCursorValid(cursor)) {
 			throw(new KeetaAnchorUserValidationError({ fields: [{ path: 'cursor', message: `cursor must be between 1-${USERNAME_CURSOR_MAX_LENGTH} characters` }] }));
 		}
 
@@ -617,9 +619,9 @@ class KeetaUsernameAnchorProvider extends KeetaUsernameAnchorBase {
 
 	/**
 	 * List the usernames of this provider, one page per call. Pass the
-	 * `nextCursor` of a page to get the next page; the last page has none.
-	 * The first page also carries `changesCursor`, from which
-	 * `getUsernameChanges` continues once all pages are read.
+	 * `nextCursor` of a page to get the next page. The last page has no
+	 * `nextCursor`. The first page also carries `changesCursor`.
+	 * `getUsernameChanges` continues from it once all pages are read.
 	 * @param parameters The cursor of the page to get, and the largest number of results to return
 	 * @returns One page of usernames, and the cursors to continue from
 	 */
@@ -635,19 +637,21 @@ class KeetaUsernameAnchorProvider extends KeetaUsernameAnchorBase {
 			throw(await this.#parseResponseError(responseJSON));
 		}
 
-		if (limit !== undefined && responseJSON.results.length > limit) {
+		if (responseJSON.results.length > Math.min(limit ?? USERNAME_MAX_PAGE_SIZE, USERNAME_MAX_PAGE_SIZE)) {
 			throw(new Error('Username provider returned more results than the limit'));
 		}
 
-		assertResponseCursorValid(responseJSON.nextCursor, 'nextCursor');
-		if (responseJSON.nextCursor !== undefined && responseJSON.nextCursor === cursor) {
-			throw(new Error('Username provider returned the requested cursor as nextCursor'));
+		if (responseJSON.nextCursor !== undefined) {
+			assertResponseCursorValid(responseJSON.nextCursor, 'nextCursor');
+			if (responseJSON.nextCursor === cursor) {
+				throw(new Error('Username provider returned the requested cursor as nextCursor'));
+			}
 		}
 
-		/* Only the first page carries `changesCursor`; one on a later page would lose changes */
+		/* Only the first page carries `changesCursor`. One from a later page would lose changes. */
 		let changesCursor: string | undefined;
 		if (cursor === undefined) {
-			assertResponseCursorValid(responseJSON.changesCursor, 'changesCursor', true);
+			assertResponseCursorValid(responseJSON.changesCursor, 'changesCursor');
 			changesCursor = responseJSON.changesCursor;
 		}
 
@@ -667,7 +671,7 @@ class KeetaUsernameAnchorProvider extends KeetaUsernameAnchorBase {
 	/**
 	 * Get the changes to usernames of this provider after a cursor, one
 	 * page per call, in the order the provider applied them. Pass the
-	 * `nextCursor` of a page to get the next page; an empty page means
+	 * `nextCursor` of a page to get the next page. An empty page means
 	 * there are no newer changes yet.
 	 * @param parameters The cursor to continue from (`changesCursor` of a list, or `nextCursor` of a previous page), and the largest number of changes to return
 	 * @returns One page of changes, and the cursor to continue from
@@ -684,7 +688,7 @@ class KeetaUsernameAnchorProvider extends KeetaUsernameAnchorBase {
 			throw(await this.#parseResponseError(responseJSON));
 		}
 
-		if (limit !== undefined && responseJSON.changes.length > limit) {
+		if (responseJSON.changes.length > Math.min(limit ?? USERNAME_MAX_PAGE_SIZE, USERNAME_MAX_PAGE_SIZE)) {
 			throw(new Error('Username provider returned more changes than the limit'));
 		}
 
