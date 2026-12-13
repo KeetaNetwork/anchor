@@ -81,7 +81,7 @@ import {
 import type { ServiceMetadata } from '../../lib/resolver.ts';
 import type { Signable } from '../../lib/utils/signing.js';
 import { verifySignedRequest } from '../../lib/http-server/request-signing.js';
-import type Account from '@keetanetwork/keetanet-client/lib/account.js';
+import type { Account } from '@keetanetwork/keetanet-client/lib/account.js';
 import type { ExtractOk, HTTPSignedFieldURLParameters } from '../../lib/http-server/common.js';
 import { assertHTTPSignedField, parseSignatureFromURL } from '../../lib/http-server/common.js';
 import type { JSONSerializable } from '@keetanetwork/keetanet-client/lib/utils/conversion.js';
@@ -146,12 +146,12 @@ export interface KeetaAnchorAssetMovementServerConfig extends KeetaAnchorMetadat
 		/**
 		 * Method to get the status of a transfer
 		 */
-		getTransferStatus?: (id: string, account: Account.Account | null) => Promise<ExtractOk<KeetaAssetMovementAnchorGetTransferStatusResponse>>;
+		getTransferStatus?: (id: string, account: Account | null) => Promise<ExtractOk<KeetaAssetMovementAnchorGetTransferStatusResponse>>;
 
 		/**
 		 * Method to get the authenticated account's readiness/status for asset movement.
 		 */
-		getAccountStatus?: (account: Account.Account) => Promise<KeetaAssetMovementAnchorAccountStatus>;
+		getAccountStatus?: (account: Account) => Promise<KeetaAssetMovementAnchorAccountStatus>;
 
 		/**
 		 * Method to list transactions
@@ -171,12 +171,12 @@ export interface KeetaAnchorAssetMovementServerConfig extends KeetaAnchorMetadat
 		/**
 		 * Method to deactivate a persistent forwarding address template
 		 */
-		deactivatePersistentForwardingTemplate?: (id: string, account: Account.Account | null) => Promise<ExtractOk<KeetaAssetMovementAnchorDeactivatePersistentForwardingTemplateResponse>>;
+		deactivatePersistentForwardingTemplate?: (id: string, account: Account | null) => Promise<ExtractOk<KeetaAssetMovementAnchorDeactivatePersistentForwardingTemplateResponse>>;
 
 		/**
 		 * Method to deactivate a persistent forwarding address
 		 */
-		deactivatePersistentForwarding?: (id: string, account: Account.Account | null) => Promise<ExtractOk<KeetaAssetMovementAnchorDeactivatePersistentForwardingResponse>>;
+		deactivatePersistentForwarding?: (id: string, account: Account | null) => Promise<ExtractOk<KeetaAssetMovementAnchorDeactivatePersistentForwardingResponse>>;
 	}
 };
 
@@ -257,7 +257,7 @@ export class KeetaNetAssetMovementAnchorHTTPServer extends KeetaAnchorMetadataSe
 				params: Map<string, string>;
 				body: SerializedRequest | undefined,
 				url: URL,
-				account: Account.Account | null
+				account: Account | null
 				// Typescript needs any here, but eslint does not like it
 				// eslint-disable-next-line @typescript-eslint/no-explicit-any
 			}) => NonNullable<KeetaAnchorAssetMovementServerConfig['assetMovement'][HandlerName]> extends (...args: infer R extends any[]) => any ? R : never;
@@ -291,7 +291,7 @@ export class KeetaNetAssetMovementAnchorHTTPServer extends KeetaAnchorMetadataSe
 				 * A request that names an account must prove it, so a
 				 * handler never sees an account nobody signed for
 				 */
-				let account: Account.Account | null = null;
+				let account: Account | null = null;
 				if (authenticationRequired || (request !== undefined && ('signed' in request || 'account' in request))) {
 					let signed;
 					if (input.getSignatureFieldAccountFromRequest !== undefined) {
