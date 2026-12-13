@@ -102,6 +102,19 @@ export interface KeetaContractsAnchorDeployInput {
 	createsTokens?: boolean;
 }
 
+/** What an upgrade changes: each field left out keeps the contract's current one. */
+export interface KeetaContractsAnchorUpgradeInput {
+	contract: KeetaNetAccount | string;
+	/** New code, an sBPF v3 ELF file; the contract keeps its state, balances and address */
+	code?: Uint8Array;
+	/** A new sequencer for the contract's calls */
+	sequencer?: KeetaContractsAnchorProvider | KeetaNetAccount | string;
+	/** A new admin; a contract with an admin always keeps one */
+	admin?: KeetaNetAccount | string;
+	/** Whether the contract may create tokens */
+	createsTokens?: boolean;
+}
+
 function address(account: KeetaNetAccount | string): string {
 	return(typeof account === 'string' ? account : account.publicKeyString.get());
 }
@@ -384,6 +397,48 @@ export class KeetaContractsAnchorClient {
 	}
 
 	/**
+	 * Upgrade a contract this account is the admin of: replace its code, its
+	 * sequencer, its admin or whether it creates tokens. The contract keeps
+	 * its address, state and balances, and no code runs: new code must read
+	 * the state the old code left. The upgrade is the contract's next
+	 * revision; the sequencer runs calls with it as soon as it is final, and
+	 * from `CONTRACT_UPGRADE_DELAY_MS` (ten minutes) after its block's date
+	 * representatives refuse orderings naming an older one.
+	 */
+	async upgrade(input: KeetaContractsAnchorUpgradeInput): Promise<{ contract: string; revision: bigint; block: Hex; }> {
+		const contract = toAccount(input.contract);
+		if (input.code === undefined && input.sequencer === undefined && input.admin === undefined && input.createsTokens === undefined) {
+			throw(new Error('An upgrade changes the code, the sequencer, the admin or whether the contract creates tokens'));
+		}
+		const sequencer = input.sequencer instanceof KeetaContractsAnchorProvider ? input.sequencer.sequencer : input.sequencer;
+		return(await this.serial(async () => {
+			const record = await this.client.client.getContract(contract);
+			if (record === null) {
+				throw(new Error(`${contract.publicKeyString.get()} is not a contract`));
+			}
+			if (record.admin === null) {
+				throw(new Error('The contract has no admin, so it cannot be upgraded'));
+			}
+			if (!record.admin.comparePublicKey(this.account)) {
+				throw(new Error(`Only the contract's admin, ${record.admin.publicKeyString.get()}, can upgrade it`));
+			}
+			const revision = record.revision + 1n;
+			const block = await this.#sign([{
+				type: OperationType.CONTRACT_UPGRADE,
+				contract,
+				revision,
+				...(input.code !== undefined ? { code: Buffer.from(input.code) } : {}),
+				...(sequencer !== undefined ? { sequencer: toAccount(sequencer) } : {}),
+				...(input.admin !== undefined ? { admin: toAccount(input.admin) } : {}),
+				...(input.createsTokens !== undefined ? { createsTokens: input.createsTokens } : {})
+			}]);
+			await this.publish(block, 'upgrade');
+
+			return({ contract: contract.publicKeyString.get(), revision, block: block.hash.toString().toLowerCase() });
+		}));
+	}
+
+	/**
 	 * Run a call read-only on a representative, against the state as it is
 	 * now: a view, or an estimate of a call. Nothing it writes is kept, and
 	 * no block is signed; the contract sees this client's account as its
@@ -406,8 +461,12 @@ export class KeetaContractsAnchorClient {
 		});
 	}
 
-	/** A deployed contract: its code hash, admin, creator and sequencer; `null` if the account is not a contract. */
-	async getContract(contract: KeetaNetAccount | string): Promise<{ codeHash: Hex; admin: string | null; creator: string; sequencer: string; } | null> {
+	/**
+	 * A deployed contract: its code hash, admin, creator and sequencer,
+	 * whether it creates tokens, and its revision (upgrades so far); `null`
+	 * if the account is not a contract.
+	 */
+	async getContract(contract: KeetaNetAccount | string): Promise<{ codeHash: Hex; admin: string | null; creator: string; sequencer: string; createsTokens: boolean; revision: bigint; } | null> {
 		const record = await this.client.client.getContract(address(contract));
 		if (record === null) {
 			return(null);
@@ -417,7 +476,9 @@ export class KeetaContractsAnchorClient {
 			codeHash: record.codeHash,
 			admin: record.admin?.publicKeyString.get() ?? null,
 			creator: record.creator.publicKeyString.get(),
-			sequencer: record.sequencer.publicKeyString.get()
+			sequencer: record.sequencer.publicKeyString.get(),
+			createsTokens: record.createsTokens,
+			revision: record.revision
 		});
 	}
 

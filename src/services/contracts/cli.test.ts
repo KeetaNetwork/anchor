@@ -29,6 +29,8 @@ test('reports usage errors', async () => {
 	expect((await run(['call', 'not json'])).err).toContain('must be JSON');
 	expect((await run(['call', '{"contract":"keeta_x"}'])).err).toContain('"accounts"');
 	expect((await run(['deploy', 'x.so'])).err).toContain('no such file');
+	expect((await run(['upgrade', 'keeta_x'])).err).toContain('upgrade takes new code');
+	expect((await run(['upgrade', 'keeta_x', '--creates-tokens', 'yes'])).code).toBe(2);
 	const noSeed = await run(['info', 'keeta_x']);
 	expect(noSeed.code).toBe(2);
 	expect(noSeed.err).toContain('KEETA_SEED');
@@ -79,4 +81,25 @@ contractTest('deploys a contract, calls it through a sequencer and reads its sta
 	const failed = await run(['call', JSON.stringify(instruction(contract, [], probe.fail('nope')))], deps);
 	expect(failed.code).toBe(1);
 	expect(failed.err).toContain('nope');
-}, 120_000);
+
+	// Only the admin upgrades it; the contract keeps its address and state, and runs the new code.
+	const escrow = join(dir, 'escrow.so');
+	await writeFile(escrow, program('keeta_escrow'));
+	const bob = await world.as(newAccount());
+	const refused = await run(['upgrade', contract, escrow], { connect: async () => bob });
+	expect(refused.code).toBe(1);
+	expect(refused.err).toContain(`Only the contract's admin, ${holder}`);
+	const before = (await run(['info', contract], deps)).out;
+	expect(before).toMatchObject({ revision: '0' });
+	const upgraded = await run(['upgrade', contract, escrow], deps);
+	expect(upgraded.code).toBe(0);
+	expect(upgraded.out).toMatchObject({ contract, revision: '1' });
+	const after = (await run(['info', contract], deps)).out;
+	expect(after).toMatchObject({ revision: '1', admin: holder });
+	const codeHash: unknown = typeof before === 'object' && before !== null ? Reflect.get(before, 'codeHash') : undefined;
+	expect(typeof codeHash).toBe('string');
+	expect(after).not.toMatchObject({ codeHash });
+	expect((await run(['account', contract, id], deps)).out).toEqual({ version: '1', data: one });
+	const stale = await run(['call', JSON.stringify(increment)], deps);
+	expect(stale.code).toBe(1);
+}, 180_000);
