@@ -125,6 +125,23 @@ test('assertExchangeBlockParameters', async function() {
 		]
 	}).seal())
 
+	/*
+	 * A user swap block without a RECEIVE operation must be rejected
+	 */
+	const aSendsTokenAWithoutReceiveBlock = await (new KeetaNet.lib.Block.Builder({
+		network: networkId,
+		previous: KeetaNet.lib.Block.NO_PREVIOUS,
+		signer: accountA,
+		operations: [
+			{
+				type: KeetaNet.lib.Block.OperationType.SEND,
+				to: accountB,
+				token: tokenA,
+				amount: 500n
+			}
+		]
+	}).seal());
+
 	const baseQuoteRequest = {
 		quote: {
 			convertedAmount: 4000n,
@@ -328,6 +345,26 @@ test('assertExchangeBlockParameters', async function() {
 				isQuoteBasedExchange: false
 			},
 			pass: true
+		},
+		{
+			args: {
+				allowedLiquidityAccounts: new KeetaNet.lib.Account.Set([accountB]),
+				block: aSendsTokenAWithoutReceiveBlock,
+				liquidityAccount: accountB,
+				checks: baseQuoteRequest,
+				isQuoteBasedExchange: true
+			},
+			pass: false
+		},
+		{
+			args: {
+				allowedLiquidityAccounts: new KeetaNet.lib.Account.Set([accountB]),
+				block: aSendsTokenAWithoutReceiveBlock,
+				liquidityAccount: accountB,
+				checks: baseQuoteRequest,
+				isQuoteBasedExchange: false
+			},
+			pass: false
 		}
 	];
 
