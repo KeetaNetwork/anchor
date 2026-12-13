@@ -182,12 +182,31 @@ async function createExchangeOnServer(
 	feeToken?: InstanceType<typeof KeetaNet.lib.Account<typeof KeetaNet.lib.Account.AccountKeyAlgorithm.TOKEN>>,
 	feeAmount?: bigint
 ) {
-	if (typeof quote !== 'object' || quote === null || !('account' in quote) || typeof quote.account !== 'string') {
+	if (
+		typeof quote !== 'object'
+		|| quote === null
+		|| !('account' in quote)
+		|| typeof quote.account !== 'string'
+		|| !('convertedAmount' in quote)
+		|| typeof quote.convertedAmount !== 'string'
+		|| !('request' in quote)
+		|| typeof quote.request !== 'object'
+		|| quote.request === null
+		|| !('to' in quote.request)
+		|| typeof quote.request.to !== 'string'
+		|| !('amount' in quote.request)
+		|| typeof quote.request.amount !== 'string'
+		|| !('affinity' in quote.request)
+		|| typeof quote.request.affinity !== 'string'
+	) {
 		throw(new Error('Invalid quote'));
 	}
 
 	const liquidityProvider = KeetaNet.lib.Account.fromPublicKeyString(quote.account);
+	const receiveToken = KeetaNet.lib.Account.fromPublicKeyString(quote.request.to).assertKeyType(KeetaNet.lib.Account.AccountKeyAlgorithm.TOKEN);
+	const receiveAmount = quote.request.affinity === 'to' ? BigInt(quote.request.amount) : BigInt(quote.convertedAmount);
 	const builder = client.initBuilder();
+	builder.receive(liquidityProvider, receiveAmount, receiveToken, quote.request.affinity === 'to');
 	builder.send(liquidityProvider, amount, sendToken);
 	if (feeToken !== undefined && feeAmount !== undefined && feeAmount > 0n) {
 		builder.send(liquidityProvider, feeAmount, feeToken);
@@ -500,6 +519,7 @@ test('FX Server Quote Validation Tests', async function() {
 			throw(new Error('invalid quote'));
 		}
 
+		builder.receive(KeetaNet.lib.Account.fromPublicKeyString(quote.account), 1n, token2);
 		builder.send(KeetaNet.lib.Account.fromPublicKeyString(quote.account), 100n, token1);
 		const computed = await builder.computeBlocks();
 		const block = computed.blocks[0];
@@ -915,6 +935,7 @@ test('FX Server resolves a completed exchange by the correlation id carried in i
 	const external = await new AnchorExternalBuilder().setAnchor(serverAccount, { transactionId: correlationId }).build();
 
 	const builder = userClient.initBuilder();
+	builder.receive(KeetaNet.lib.Account.fromPublicKeyString(quote.account), 500n, token2);
 	builder.send(KeetaNet.lib.Account.fromPublicKeyString(quote.account), 100n, token1, external);
 
 	const computed = await builder.computeBlocks();
@@ -1538,6 +1559,7 @@ test('FX Server queues only exchange blocks that extend the account head, and ac
 			throw(new Error('Missing user client'));
 		}
 		const builder = userClient.initBuilder();
+		builder.receive(serverAccount, 500n, token2);
 		builder.send(serverAccount, 100n, token1);
 		const computed = await builder.computeBlocks();
 		const block = computed.blocks[0];
@@ -1586,12 +1608,20 @@ test('FX Server queues only exchange blocks that extend the account head, and ac
 		network: userClient.network,
 		previous: staleBlock.hash.toString(),
 		signer: userSigner,
-		operations: [{
-			type: KeetaNet.lib.Block.OperationType.SEND,
-			to: serverAccount,
-			token: token1,
-			amount: 100n
-		}]
+		operations: [
+			{
+				type: KeetaNet.lib.Block.OperationType.RECEIVE,
+				from: serverAccount,
+				token: token2,
+				amount: 500n
+			},
+			{
+				type: KeetaNet.lib.Block.OperationType.SEND,
+				to: serverAccount,
+				token: token1,
+				amount: 100n
+			}
+		]
 	}).seal();
 	const orphanError = await expectRefused(await postExchange(secondQuote, orphanBlock), 'KeetaAnchorUserError');
 	expect(orphanError).toHaveProperty('error', 'Exchange block does not extend the account head');
@@ -1607,4 +1637,107 @@ test('FX Server queues only exchange blocks that extend the account head, and ac
 	 * A quote cannot pay for a second exchange
 	 */
 	await expectRefused(await postExchange(firstQuote, await computeSwapBlock()), 'KeetaFXAnchorQuoteValidationFailedError');
+}, 30000);
+
+test('FX Server requires RECEIVE on user blocks and signs anchor blocks with both SEND and RECEIVE', async function() {
+	await using harness = await createFXTestHarness(1);
+	const { serverAccount, serverClient, token1, token2, userClients } = harness;
+	const userClient = userClients[0];
+	if (userClient === undefined) {
+		throw(new Error('Missing user client'));
+	}
+
+	await using server = harness.createServer({
+		getConversionRateAndFee: async function() {
+			return({
+				account: serverAccount,
+				convertedAmount: 500n,
+				cost: { amount: 10n, token: token1 }
+			});
+		}
+	}, {
+		quoteConfiguration: {
+			requiresQuote: true
+		}
+	});
+
+	await server.start();
+	const url = server.url;
+
+	const quote = await getQuoteFromServer(url, token1.publicKeyString.get(), token2.publicKeyString.get(), '100');
+
+	/* 1. Reject a user block that omits RECEIVE */
+	const sendOnlyBuilder = userClient.initBuilder();
+	sendOnlyBuilder.send(serverAccount, 110n, token1);
+	const sendOnlyComputed = await sendOnlyBuilder.computeBlocks();
+	const sendOnlyBlock = sendOnlyComputed.blocks[0];
+	if (!sendOnlyBlock) {
+		throw(new Error('Expected send-only block'));
+	}
+
+	const rejectedResponse = await fetch(`${url}/api/createExchange`, {
+		method: 'POST',
+		headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+		body: JSON.stringify({
+			request: {
+				quote,
+				block: Buffer.from(sendOnlyBlock.toBytes()).toString('base64')
+			}
+		})
+	});
+	expect(rejectedResponse.status).toBe(400);
+	const rejectedData: unknown = await rejectedResponse.json();
+	expect(rejectedData).toHaveProperty('ok', false);
+	expect(rejectedData).toHaveProperty('name', 'KeetaAnchorUserError');
+
+	/* 2. Valid exchange produces an anchor block containing BOTH SEND and exact RECEIVE covering principal + fee */
+	const exchange = await createExchangeOnServer(url, quote, userClient, token1, 100n, token1, 10n);
+	const exchangeID = extractExchangeID(exchange);
+	await waitForExchangeCompletion(url, exchangeID, 10000);
+
+	// eslint-disable-next-line @typescript-eslint/consistent-type-assertions
+	const queueEntry = await server.pipeline.get(exchangeID as unknown as Parameters<typeof server.pipeline.get>[0]);
+	expect(queueEntry?.output?.blocks.length).toBeGreaterThanOrEqual(2);
+
+	const encodedAnchorBlock = queueEntry?.output?.blocks[0];
+	if (encodedAnchorBlock === undefined) {
+		throw(new Error('Expected encoded anchor block in stage1 output'));
+	}
+	const anchorBlock = new KeetaNet.lib.Block(encodedAnchorBlock);
+	expect(anchorBlock.account.comparePublicKey(serverAccount)).toBe(true);
+
+	const anchorSends = anchorBlock.operations.filter(function(op) {
+		return(op.type === KeetaNet.lib.Block.OperationType.SEND);
+	});
+	const anchorReceives = anchorBlock.operations.filter(function(op) {
+		return(op.type === KeetaNet.lib.Block.OperationType.RECEIVE);
+	});
+	expect(anchorSends.length).toBe(1);
+	expect(anchorReceives.length).toBe(1);
+	expect(anchorSends[0]?.token.comparePublicKey(token2)).toBe(true);
+	expect(anchorSends[0]?.amount).toBe(500n);
+	expect(anchorReceives[0]?.from.comparePublicKey(userClient.account)).toBe(true);
+	expect(anchorReceives[0]?.token.comparePublicKey(token1)).toBe(true);
+	expect(anchorReceives[0]?.amount).toBe(110n);
+	expect(anchorReceives[0]?.exact).toBe(true);
+
+	/*
+	 * 3. Verify that an anchor swap block carrying both SEND and RECEIVE
+	 *    cannot be settled on its own without the counterparty block.
+	 */
+	const userBalanceBefore = await userClient.balance(token2);
+	const anchorBalanceBefore = await serverClient.balance(token2);
+
+	const standaloneAnchorBuilder = serverClient.initBuilder();
+	standaloneAnchorBuilder.send(userClient.account, 500n, token2);
+	standaloneAnchorBuilder.receive(userClient.account, 110n, token1, true);
+	const standaloneAnchorBlock = (await standaloneAnchorBuilder.computeBlocks()).blocks[0];
+	if (!standaloneAnchorBlock) {
+		throw(new Error('Expected anchor block'));
+	}
+
+	await expect(userClient.client.transmit([standaloneAnchorBlock])).rejects.toMatchObject({ code: 'LEDGER_RECEIVE_NOT_MET' });
+
+	expect(await userClient.balance(token2)).toBe(userBalanceBefore);
+	expect(await serverClient.balance(token2)).toBe(anchorBalanceBefore);
 }, 30000);

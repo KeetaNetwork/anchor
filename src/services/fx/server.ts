@@ -41,7 +41,7 @@ import type { JSONSerializable, ToJSONSerializable } from '../../lib/utils/json.
 import { assertNever } from '../../lib/utils/never.js';
 import type { DeepRequired } from '../../lib/utils/types.ts';
 import * as typia from 'typia';
-import { assertExchangeBlockParametersAndComputeRefund, convertQuoteToExpectedSwapWithoutCost } from './util.js';
+import { assertExchangeBlockParametersAndComputeRefund, convertQuoteToExpectedSwapWithoutCost, extractUserSwapOperations } from './util.js';
 import type { RefundValue } from './util.js';
 import { AsyncDisposableStack } from '../../lib/utils/defer.js';
 import { asleep } from '../../lib/utils/asleep.js';
@@ -875,16 +875,117 @@ class KeetaFXAnchorQueuePipelineStage1 extends KeetaAnchorQueueRunner<KeetaFXAnc
 			});
 			refunds = refundResult.refunds;
 
-			for (const refund of refunds) {
-				builder.send(block.account, refund.amount, refund.token);
-			}
-
 			expected = convertQuoteToExpectedSwapWithoutCost({ quote, request });
+		}
+
+		/*
+		 * Extract and re-validate the user's SEND and RECEIVE operations so the
+		 * anchor only ever signs a single atomic block containing both SEND and
+		 * RECEIVE matching the user's transfers (principal + cost/refunds).
+		 */
+		let userOps;
+		try {
+			userOps = extractUserSwapOperations(block, entry.request.account);
+		} catch (error) {
+			return({
+				status: 'failed_permanently',
+				output: null,
+				error: error instanceof Error ? error.message : String(error)
+			});
+		}
+
+		const expectedReceiveTokenPub = expected.receive.token.publicKeyString.get();
+		const expectedSendTokenPub = expected.send.token.publicKeyString.get();
+		const userPrincipalSent = userOps.sends.get(expectedReceiveTokenPub)?.amount ?? 0n;
+		const userExpectedReceive = userOps.receives.get(expectedSendTokenPub)?.amount;
+
+		if (expected.receive.amount <= 0n || userPrincipalSent < expected.receive.amount) {
+			return({
+				status: 'failed_permanently',
+				output: null,
+				error: `Exchange block does not send required amount of ${expected.receive.amount} for token ${expectedReceiveTokenPub}`
+			});
+		}
+
+		if (expected.send.amount <= 0n || userExpectedReceive === undefined || userExpectedReceive <= 0n || userExpectedReceive > expected.send.amount) {
+			return({
+				status: 'failed_permanently',
+				output: null,
+				error: `Exchange block is missing a valid receive operation for token ${expectedSendTokenPub}`
+			});
+		}
+
+		for (const refund of refunds) {
+			const refundTokenPub = refund.token.publicKeyString.get();
+			const userSentRefundToken = userOps.sends.get(refundTokenPub)?.amount ?? 0n;
+			if (refund.amount <= 0n || userSentRefundToken < refund.amount) {
+				return({
+					status: 'failed_permanently',
+					output: null,
+					error: `Exchange block does not cover refund of ${refund.amount} for token ${refundTokenPub}`
+				});
+			}
+		}
+
+		for (const refund of refunds) {
+			builder.send(block.account, refund.amount, refund.token);
 		}
 
 		builder.send(block.account, expected.send.amount, expected.send.token);
 
+		/*
+		 * Bind the anchor's block to the user's SEND(s) with exact RECEIVE
+		 * operations so the anchor block cannot be extracted and settled alone.
+		 */
+		let addedReceiveCount = 0;
+		for (const { token, amount } of userOps.sends.values()) {
+			if (amount > 0n) {
+				builder.receive(block.account, amount, token, true);
+				addedReceiveCount++;
+			}
+		}
+
+		if (addedReceiveCount === 0) {
+			return({
+				status: 'failed_permanently',
+				output: null,
+				error: 'Refusing to sign anchor swap block without RECEIVE operation'
+			});
+		}
+
 		const sendBlock = await builder.computeBlocks();
+
+		if (sendBlock.blocks.length !== 1) {
+			return({
+				status: 'failed_permanently',
+				output: null,
+				error: `Expected anchor swap to produce exactly 1 block, got ${sendBlock.blocks.length}`
+			});
+		}
+
+		const anchorBlock = sendBlock.blocks[0];
+		const hasAnchorSend = anchorBlock?.operations.some(function(operation) {
+			const matchesSend = operation.type === KeetaNet.lib.Block.OperationType.SEND
+				&& operation.to.comparePublicKey(block.account)
+				&& operation.token.comparePublicKey(expected.send.token)
+				&& operation.amount >= expected.send.amount;
+			return(matchesSend);
+		}) ?? false;
+		const hasAnchorReceive = anchorBlock?.operations.some(function(operation) {
+			const matchesReceive = operation.type === KeetaNet.lib.Block.OperationType.RECEIVE
+				&& operation.from.comparePublicKey(block.account)
+				&& operation.token.comparePublicKey(expected.receive.token)
+				&& operation.amount >= expected.receive.amount;
+			return(matchesReceive);
+		}) ?? false;
+
+		if (!hasAnchorSend || !hasAnchorReceive) {
+			return({
+				status: 'failed_permanently',
+				output: null,
+				error: 'Anchor swap block is missing required SEND or RECEIVE operation'
+			});
+		}
 
 		const swapBlocks = [ ...sendBlock.blocks, block ];
 

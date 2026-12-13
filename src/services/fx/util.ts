@@ -41,6 +41,65 @@ export function convertQuoteToExpectedSwapWithoutCost(input: {
 }
 
 export type RefundValue = { token: TokenAddress; amount: bigint; };
+
+export type ExtractedUserSwapOperations = {
+	sends: Map<string, { token: TokenAddress; amount: bigint }>;
+	receives: Map<string, { token: TokenAddress; amount: bigint }>;
+};
+
+/**
+ * Extract and validate all SEND and RECEIVE operations in a user's swap block
+ * against the target liquidity account.
+ */
+export function extractUserSwapOperations(
+	block: InstanceType<typeof KeetaNet['lib']['Block']>,
+	liquidityAccount: InstanceType<typeof KeetaNet['lib']['Account']>
+): ExtractedUserSwapOperations {
+	const sends = new Map<string, { token: TokenAddress; amount: bigint }>();
+	const receives = new Map<string, { token: TokenAddress; amount: bigint }>();
+
+	for (const operation of block.operations) {
+		if (operation.type === KeetaNet.lib.Block.OperationType.SEND) {
+			if (!(operation.to.comparePublicKey(liquidityAccount))) {
+				throw(new KeetaAnchorUserError('Send operations in exchange block must be made sending to liquidity account'));
+			}
+
+			if (operation.amount <= 0n) {
+				throw(new KeetaAnchorUserError('Send operations in exchange block must have positive amounts'));
+			}
+
+			const tokenPub = operation.token.publicKeyString.get();
+			const existing = sends.get(tokenPub);
+			sends.set(tokenPub, {
+				token: operation.token,
+				amount: (existing?.amount ?? 0n) + operation.amount
+			});
+		} else if (operation.type === KeetaNet.lib.Block.OperationType.RECEIVE) {
+			if (!(operation.from.comparePublicKey(liquidityAccount))) {
+				throw(new KeetaAnchorUserError('Receive operations in exchange block must be made requesting from liquidity account'));
+			}
+
+			if (operation.amount <= 0n) {
+				throw(new KeetaAnchorUserError('Receive operations in exchange block must have positive amounts'));
+			}
+
+			const tokenPub = operation.token.publicKeyString.get();
+			if (receives.has(tokenPub)) {
+				throw(new KeetaAnchorUserError(`Multiple receive operations for token ${tokenPub} in exchange block are not allowed`));
+			}
+
+			receives.set(tokenPub, {
+				token: operation.token,
+				amount: operation.amount
+			});
+		} else {
+			throw(new KeetaAnchorUserError(`Invalid operation type in exchange block: ${operation.type}`));
+		}
+	}
+
+	return({ sends, receives });
+}
+
 export function assertExchangeBlockParametersAndComputeRefund(args: {
 	block: InstanceType<typeof KeetaNet['lib']['Block']>;
 	liquidityAccount: InstanceType<typeof KeetaNet['lib']['Account']>;
@@ -57,52 +116,20 @@ export function assertExchangeBlockParametersAndComputeRefund(args: {
 		throw(new KeetaAnchorUserError(`Invalid liquidity account provided ${args.liquidityAccount.publicKeyString.get()}`));
 	}
 
-	const userSent: { [tokenPublicKey: string]: bigint; } = {};
-	const userExpectsReceive: { [tokenPublicKey: string]: bigint; } = {};
-	for (const operation of args.block.operations) {
-		let validToken;
-		if (operation.type === KeetaNet.lib.Block.OperationType.SEND) {
-			if (!(operation.to.comparePublicKey(args.liquidityAccount))) {
-				throw(new KeetaAnchorUserError('Send operations in exchange block must be made sending to liquidity account'));
-			}
+	const { sends, receives } = extractUserSwapOperations(args.block, args.liquidityAccount);
 
-			if (operation.token.comparePublicKey(args.checks.request.from)) {
-				validToken = true;
-			} else if (operation.token.comparePublicKey(args.checks.quote.cost.token) && args.checks.quote.cost.amount > 0n) {
-				validToken = true;
-			} else {
-				validToken = false;
-			}
+	for (const { token } of sends.values()) {
+		const validToken = token.comparePublicKey(args.checks.request.from)
+			|| (token.comparePublicKey(args.checks.quote.cost.token) && args.checks.quote.cost.amount > 0n);
 
-			const tokenPub = operation.token.publicKeyString.get();
-
-			if (!(userSent[tokenPub])) {
-				userSent[tokenPub] = 0n;
-			}
-
-			userSent[tokenPub] += operation.amount;
-		} else if (operation.type === KeetaNet.lib.Block.OperationType.RECEIVE) {
-			if (!(operation.from.comparePublicKey(args.liquidityAccount))) {
-				throw(new KeetaAnchorUserError('Receive operations in exchange block must be made requesting from liquidity account'));
-			}
-
-			validToken = operation.token.comparePublicKey(args.checks.request.to);
-
-			const tokenPub = operation.token.publicKeyString.get();
-
-			if (!(userExpectsReceive[tokenPub])) {
-				userExpectsReceive[tokenPub] = 0n;
-			} else {
-				throw(new KeetaAnchorUserError(`Multiple receive operations for token ${tokenPub} in exchange block are not allowed`));
-			}
-
-			userExpectsReceive[tokenPub] += operation.amount;
-		} else {
-			throw(new KeetaAnchorUserError(`Invalid operation type in exchange block: ${operation.type}`));
+		if (!validToken) {
+			throw(new KeetaAnchorUserError(`Invalid token sent/received in exchange block: ${token.publicKeyString.get()}`));
 		}
+	}
 
-		if (!(validToken)) {
-			throw(new KeetaAnchorUserError(`Invalid token sent/received in exchange block: ${operation.token.publicKeyString.get()}`));
+	for (const { token } of receives.values()) {
+		if (!token.comparePublicKey(args.checks.request.to)) {
+			throw(new KeetaAnchorUserError(`Invalid token sent/received in exchange block: ${token.publicKeyString.get()}`));
 		}
 	}
 
@@ -130,7 +157,7 @@ export function assertExchangeBlockParametersAndComputeRefund(args: {
 	const refunds: RefundValue[] = [];
 
 	for (const [ tokenPub, amount ] of Object.entries(userSendsMinimum)) {
-		const userDidSend = userSent[tokenPub] ?? 0n;
+		const userDidSend = sends.get(tokenPub)?.amount ?? 0n;
 
 		if (userDidSend !== amount && args.isQuoteBasedExchange) {
 			throw(new KeetaAnchorUserError(`For quote based exchanges, user must send exactly the expected amount of ${amount} for token ${tokenPub}, user sent ${userDidSend}`));
@@ -168,7 +195,11 @@ export function assertExchangeBlockParametersAndComputeRefund(args: {
 	}
 
 	for (const [ tokenPub, amount ] of Object.entries(userWillReceiveMaximum)) {
-		const userAskedReceive = userExpectsReceive[tokenPub] ?? 0n;
+		const userAskedReceive = receives.get(tokenPub)?.amount;
+
+		if (userAskedReceive === undefined || userAskedReceive <= 0n) {
+			throw(new KeetaAnchorUserError(`Exchange block is missing required receive operation for token ${tokenPub}`));
+		}
 
 		if (userAskedReceive > amount) {
 			throw(new KeetaAnchorUserError(`Expected to receive maximum of ${amount}, user asked for ${userAskedReceive} for token ${tokenPub}`));
