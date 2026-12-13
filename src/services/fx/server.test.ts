@@ -1,4 +1,4 @@
-import { expect, test } from 'vitest';
+import { expect, test, vi } from 'vitest';
 import { KeetaNetFXAnchorHTTPServer } from './server.js';
 import type { GetConversionRateAndFeeContext } from './server.js';
 import type { ConversionInputCanonicalJSON, KeetaNetTokenPublicKeyString } from './common.js';
@@ -1639,7 +1639,7 @@ test('FX Server queues only exchange blocks that extend the account head, and ac
 	await expectRefused(await postExchange(firstQuote, await computeSwapBlock()), 'KeetaFXAnchorQuoteValidationFailedError');
 }, 30000);
 
-test('FX Server requires RECEIVE on user blocks and signs anchor blocks with both SEND and RECEIVE', async function() {
+test('FX Server requires RECEIVE on user blocks, binds exact RECEIVE on signed anchor blocks, and refuses standalone anchor settlement', async function() {
 	await using harness = await createFXTestHarness(1);
 	const { serverAccount, serverClient, token1, token2, userClients } = harness;
 	const userClient = userClients[0];
@@ -1664,13 +1664,12 @@ test('FX Server requires RECEIVE on user blocks and signs anchor blocks with bot
 	await server.start();
 	const url = server.url;
 
-	const quote = await getQuoteFromServer(url, token1.publicKeyString.get(), token2.publicKeyString.get(), '100');
+	const quote1 = await getQuoteFromServer(url, token1.publicKeyString.get(), token2.publicKeyString.get(), '100');
 
 	/* 1. Reject a user block that omits RECEIVE */
 	const sendOnlyBuilder = userClient.initBuilder();
 	sendOnlyBuilder.send(serverAccount, 110n, token1);
-	const sendOnlyComputed = await sendOnlyBuilder.computeBlocks();
-	const sendOnlyBlock = sendOnlyComputed.blocks[0];
+	const sendOnlyBlock = (await sendOnlyBuilder.computeBlocks()).blocks[0];
 	if (!sendOnlyBlock) {
 		throw(new Error('Expected send-only block'));
 	}
@@ -1680,7 +1679,7 @@ test('FX Server requires RECEIVE on user blocks and signs anchor blocks with bot
 		headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
 		body: JSON.stringify({
 			request: {
-				quote,
+				quote: quote1,
 				block: Buffer.from(sendOnlyBlock.toBytes()).toString('base64')
 			}
 		})
@@ -1690,54 +1689,245 @@ test('FX Server requires RECEIVE on user blocks and signs anchor blocks with bot
 	expect(rejectedData).toHaveProperty('ok', false);
 	expect(rejectedData).toHaveProperty('name', 'KeetaAnchorUserError');
 
-	/* 2. Valid exchange produces an anchor block containing BOTH SEND and exact RECEIVE covering principal + fee */
-	const exchange = await createExchangeOnServer(url, quote, userClient, token1, 100n, token1, 10n);
-	const exchangeID = extractExchangeID(exchange);
-	await waitForExchangeCompletion(url, exchangeID, 10000);
-
-	// eslint-disable-next-line @typescript-eslint/consistent-type-assertions
-	const queueEntry = await server.pipeline.get(exchangeID as unknown as Parameters<typeof server.pipeline.get>[0]);
-	expect(queueEntry?.output?.blocks.length).toBeGreaterThanOrEqual(2);
-
-	const encodedAnchorBlock = queueEntry?.output?.blocks[0];
-	if (encodedAnchorBlock === undefined) {
-		throw(new Error('Expected encoded anchor block in stage1 output'));
-	}
-	const anchorBlock = new KeetaNet.lib.Block(encodedAnchorBlock);
-	expect(anchorBlock.account.comparePublicKey(serverAccount)).toBe(true);
-
-	const anchorSends = anchorBlock.operations.filter(function(op) {
-		return(op.type === KeetaNet.lib.Block.OperationType.SEND);
-	});
-	const anchorReceives = anchorBlock.operations.filter(function(op) {
-		return(op.type === KeetaNet.lib.Block.OperationType.RECEIVE);
-	});
-	expect(anchorSends.length).toBe(1);
-	expect(anchorReceives.length).toBe(1);
-	expect(anchorSends[0]?.token.comparePublicKey(token2)).toBe(true);
-	expect(anchorSends[0]?.amount).toBe(500n);
-	expect(anchorReceives[0]?.from.comparePublicKey(userClient.account)).toBe(true);
-	expect(anchorReceives[0]?.token.comparePublicKey(token1)).toBe(true);
-	expect(anchorReceives[0]?.amount).toBe(110n);
-	expect(anchorReceives[0]?.exact).toBe(true);
-
 	/*
-	 * 3. Verify that an anchor swap block carrying both SEND and RECEIVE
-	 *    cannot be settled on its own without the counterparty block.
+	 * 2. Intercept the real block signed by the FX server before it settles,
+	 *    verify it carries SEND + exact RECEIVE, and confirm transmitting that
+	 *    exact signed anchor block alone fails with LEDGER_RECEIVE_NOT_MET.
 	 */
 	const userBalanceBefore = await userClient.balance(token2);
 	const anchorBalanceBefore = await serverClient.balance(token2);
+	let interceptedAnchorBlock: InstanceType<typeof KeetaNet.lib.Block> | undefined;
 
-	const standaloneAnchorBuilder = serverClient.initBuilder();
-	standaloneAnchorBuilder.send(userClient.account, 500n, token2);
-	standaloneAnchorBuilder.receive(userClient.account, 110n, token1, true);
-	const standaloneAnchorBlock = (await standaloneAnchorBuilder.computeBlocks()).blocks[0];
-	if (!standaloneAnchorBlock) {
-		throw(new Error('Expected anchor block'));
+	const transmitSpy = vi.spyOn(serverClient.client, 'transmit').mockImplementationOnce(async function(blocks) {
+		interceptedAnchorBlock = blocks.find(function(b) {
+			return(b.account.comparePublicKey(serverAccount));
+		});
+		throw(KeetaNet.lib.Error.fromJSON({
+			code: 'LEDGER_PREVIOUS_ALREADY_USED',
+			type: 'LEDGER',
+			message: 'Intercepted before settlement',
+			shouldRetry: false
+		}));
+	});
+
+	const interceptedExchange = await createExchangeOnServer(url, quote1, userClient, token1, 100n, token1, 10n);
+	const interceptedExchangeID = extractExchangeID(interceptedExchange);
+
+	/* Wait for Stage 1 to hit the spy and record permanent failure */
+	let interceptedStatus: unknown;
+	for (let attempt = 0; attempt < 100; attempt++) {
+		const res = await fetch(`${url}/api/getExchangeStatus/${interceptedExchangeID}`, {
+			headers: { 'Accept': 'application/json' }
+		});
+		interceptedStatus = await res.json();
+		if (
+			typeof interceptedStatus === 'object'
+			&& interceptedStatus !== null
+			&& 'status' in interceptedStatus
+			&& interceptedStatus.status === 'failed'
+		) {
+			break;
+		}
+		await asleep(50);
+	}
+	transmitSpy.mockRestore();
+	expect(interceptedStatus).toMatchObject({ ok: false, status: 'failed' });
+
+	if (interceptedAnchorBlock === undefined) {
+		throw(new Error('Expected to intercept the real anchor block signed by the FX server'));
 	}
 
-	await expect(userClient.client.transmit([standaloneAnchorBlock])).rejects.toMatchObject({ code: 'LEDGER_RECEIVE_NOT_MET' });
+	const interceptedSends = interceptedAnchorBlock.operations.filter(function(op) {
+		return(op.type === KeetaNet.lib.Block.OperationType.SEND);
+	});
+	const interceptedReceives = interceptedAnchorBlock.operations.filter(function(op) {
+		return(op.type === KeetaNet.lib.Block.OperationType.RECEIVE);
+	});
+	expect(interceptedSends.length).toBe(1);
+	expect(interceptedReceives.length).toBe(1);
+	expect(interceptedSends[0]?.token.comparePublicKey(token2)).toBe(true);
+	expect(interceptedSends[0]?.amount).toBe(500n);
+	expect(interceptedReceives[0]?.from.comparePublicKey(userClient.account)).toBe(true);
+	expect(interceptedReceives[0]?.token.comparePublicKey(token1)).toBe(true);
+	expect(interceptedReceives[0]?.amount).toBe(110n);
+	expect(interceptedReceives[0]?.exact).toBe(true);
 
+	await expect(userClient.client.transmit([interceptedAnchorBlock])).rejects.toMatchObject({ code: 'LEDGER_RECEIVE_NOT_MET' });
 	expect(await userClient.balance(token2)).toBe(userBalanceBefore);
 	expect(await serverClient.balance(token2)).toBe(anchorBalanceBefore);
+
+	/*
+	 * 3. Valid exchange with an exact user RECEIVE settles cleanly and the
+	 *    on-chain anchor block carries both SEND and exact RECEIVE.
+	 */
+	const quote2 = await getQuoteFromServer(url, token1.publicKeyString.get(), token2.publicKeyString.get(), '100');
+	const exactUserBuilder = userClient.initBuilder();
+	exactUserBuilder.send(serverAccount, 110n, token1);
+	exactUserBuilder.receive(serverAccount, 500n, token2, true);
+	const exactUserBlock = (await exactUserBuilder.computeBlocks()).blocks[0];
+	if (!exactUserBlock) {
+		throw(new Error('Expected exact user swap block'));
+	}
+
+	const exactResponse = await fetch(`${url}/api/createExchange`, {
+		method: 'POST',
+		headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+		body: JSON.stringify({
+			request: {
+				quote: quote2,
+				block: Buffer.from(exactUserBlock.toBytes()).toString('base64')
+			}
+		})
+	});
+	expect(exactResponse.status).toBe(200);
+	const exactExchange: unknown = await exactResponse.json();
+	const exactExchangeID = extractExchangeID(exactExchange);
+	await waitForExchangeCompletion(url, exactExchangeID, 10000);
+
+	const history = await serverClient.history({ depth: 1 });
+	const settledAnchorBlock = history[0]?.voteStaple.blocks.find(function(b) {
+		return(b.account.comparePublicKey(serverAccount));
+	});
+	expect(settledAnchorBlock).toBeDefined();
+	const settledReceives = settledAnchorBlock?.operations.filter(function(op) {
+		return(op.type === KeetaNet.lib.Block.OperationType.RECEIVE);
+	}) ?? [];
+	expect(settledReceives.length).toBe(1);
+	expect(settledReceives[0]?.token.comparePublicKey(token1)).toBe(true);
+	expect(settledReceives[0]?.amount).toBe(110n);
+	expect(settledReceives[0]?.exact).toBe(true);
+	expect(await userClient.balance(token2)).toBe(userBalanceBefore + 500n);
+}, 30000);
+
+test('FX Server binds exact RECEIVE per token for separate-token fees and overpay refunds', async function() {
+	await using harness = await createFXTestHarness(1);
+	const { serverAccount, serverClient, token1, token2, userClients } = harness;
+	const userClient = userClients[0];
+	if (userClient === undefined) {
+		throw(new Error('Missing user client'));
+	}
+
+	/* Create a separate fee token and fund the user */
+	const { account: feeToken } = await serverClient.generateIdentifier(KeetaNet.lib.Account.AccountKeyAlgorithm.TOKEN);
+	if (!feeToken.isToken()) {
+		throw(new Error('Fee token is not a token'));
+	}
+	await serverClient.setInfo({
+		name: '',
+		description: '',
+		metadata: '',
+		defaultPermission: new KeetaNet.lib.Permissions(['ACCESS'], [])
+	}, { account: feeToken });
+	await serverClient.modTokenSupplyAndBalance(1000n, feeToken);
+	await serverClient.send(userClient.account, 1000n, feeToken);
+
+	/* 1. Separate-token fee: anchor block carries two exact RECEIVEs (principal + fee token) */
+	await using feeServer = harness.createServer({
+		getConversionRateAndFee: async function() {
+			return({
+				account: serverAccount,
+				convertedAmount: 500n,
+				cost: { amount: 25n, token: feeToken }
+			});
+		}
+	}, {
+		quoteConfiguration: {
+			requiresQuote: true
+		}
+	});
+	await feeServer.start();
+
+	const feeQuote = await getQuoteFromServer(feeServer.url, token1.publicKeyString.get(), token2.publicKeyString.get(), '100');
+	const feeExchange = await createExchangeOnServer(feeServer.url, feeQuote, userClient, token1, 100n, feeToken, 25n);
+	await waitForExchangeCompletion(feeServer.url, extractExchangeID(feeExchange), 10000);
+
+	const feeHistory = await serverClient.history({ depth: 1 });
+	const feeAnchorBlock = feeHistory[0]?.voteStaple.blocks.find(function(b) {
+		return(b.account.comparePublicKey(serverAccount));
+	});
+	const feeAnchorReceives = feeAnchorBlock?.operations.filter(function(op) {
+		return(op.type === KeetaNet.lib.Block.OperationType.RECEIVE);
+	}) ?? [];
+	expect(feeAnchorReceives.length).toBe(2);
+	expect(feeAnchorReceives.some(function(op) {
+		return(op.from.comparePublicKey(userClient.account) && op.token.comparePublicKey(token1) && op.amount === 100n && op.exact);
+	})).toBe(true);
+	expect(feeAnchorReceives.some(function(op) {
+		return(op.from.comparePublicKey(userClient.account) && op.token.comparePublicKey(feeToken) && op.amount === 25n && op.exact);
+	})).toBe(true);
+
+	/* 2. Overpay refund (affinity=to, non-quote): anchor RECEIVE matches gross pre-refund amount */
+	await using refundServer = harness.createServer({
+		getConversionRateAndFee: async function() {
+			return({
+				account: serverAccount,
+				convertedAmount: 100n,
+				cost: { amount: 10n, token: token1 }
+			});
+		}
+	}, {
+		quoteConfiguration: {
+			requiresQuote: false,
+			validateQuoteBeforeExchange: false,
+			issueQuotes: false
+		}
+	});
+	await refundServer.start();
+
+	const userToken1Before = await userClient.balance(token1);
+	const userToken2Before = await userClient.balance(token2);
+
+	const overpayBuilder = userClient.initBuilder();
+	overpayBuilder.send(serverAccount, 130n, token1);
+	overpayBuilder.receive(serverAccount, 500n, token2, false);
+	const overpayBlock = (await overpayBuilder.computeBlocks()).blocks[0];
+	if (!overpayBlock) {
+		throw(new Error('Expected overpay block'));
+	}
+
+	const overpayResponse = await fetch(`${refundServer.url}/api/createExchange`, {
+		method: 'POST',
+		headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+		body: JSON.stringify({
+			request: {
+				request: {
+					from: token1.publicKeyString.get(),
+					to: token2.publicKeyString.get(),
+					amount: '500',
+					affinity: 'to'
+				},
+				account: serverAccount.publicKeyString.get(),
+				block: Buffer.from(overpayBlock.toBytes()).toString('base64')
+			}
+		})
+	});
+	expect(overpayResponse.status).toBe(200);
+	const overpayExchange: unknown = await overpayResponse.json();
+	await waitForExchangeCompletion(refundServer.url, extractExchangeID(overpayExchange), 10000);
+
+	const refundHistory = await serverClient.history({ depth: 1 });
+	const refundAnchorBlock = refundHistory[0]?.voteStaple.blocks.find(function(b) {
+		return(b.account.comparePublicKey(serverAccount));
+	});
+	const refundAnchorSends = refundAnchorBlock?.operations.filter(function(op) {
+		return(op.type === KeetaNet.lib.Block.OperationType.SEND);
+	}) ?? [];
+	const refundAnchorReceives = refundAnchorBlock?.operations.filter(function(op) {
+		return(op.type === KeetaNet.lib.Block.OperationType.RECEIVE);
+	}) ?? [];
+
+	expect(refundAnchorSends.some(function(op) {
+		return(op.token.comparePublicKey(token1) && op.amount === 20n);
+	})).toBe(true);
+	expect(refundAnchorSends.some(function(op) {
+		return(op.token.comparePublicKey(token2) && op.amount === 500n);
+	})).toBe(true);
+	expect(refundAnchorReceives.length).toBe(1);
+	expect(refundAnchorReceives[0]?.from.comparePublicKey(userClient.account)).toBe(true);
+	expect(refundAnchorReceives[0]?.token.comparePublicKey(token1)).toBe(true);
+	expect(refundAnchorReceives[0]?.amount).toBe(130n);
+	expect(refundAnchorReceives[0]?.exact).toBe(true);
+
+	expect(await userClient.balance(token1)).toBe(userToken1Before - 110n);
+	expect(await userClient.balance(token2)).toBe(userToken2Before + 500n);
 }, 30000);
