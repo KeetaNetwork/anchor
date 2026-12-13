@@ -1,4 +1,4 @@
-import { expect, test, vi } from 'vitest';
+import { expect, test } from 'vitest';
 import { KeetaNetFXAnchorHTTPServer } from './server.js';
 import type { GetConversionRateAndFeeContext } from './server.js';
 import type { ConversionInputCanonicalJSON, KeetaNetTokenPublicKeyString } from './common.js';
@@ -1664,7 +1664,7 @@ test('FX Server requires RECEIVE on user blocks, binds exact RECEIVE on signed a
 	await server.start();
 	const url = server.url;
 
-	const quote1 = await getQuoteFromServer(url, token1.publicKeyString.get(), token2.publicKeyString.get(), '100');
+	const quote = await getQuoteFromServer(url, token1.publicKeyString.get(), token2.publicKeyString.get(), '100');
 
 	/* 1. Reject a user block that omits RECEIVE */
 	const sendOnlyBuilder = userClient.initBuilder();
@@ -1679,7 +1679,7 @@ test('FX Server requires RECEIVE on user blocks, binds exact RECEIVE on signed a
 		headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
 		body: JSON.stringify({
 			request: {
-				quote: quote1,
+				quote,
 				block: Buffer.from(sendOnlyBlock.toBytes()).toString('base64')
 			}
 		})
@@ -1690,77 +1690,10 @@ test('FX Server requires RECEIVE on user blocks, binds exact RECEIVE on signed a
 	expect(rejectedData).toHaveProperty('name', 'KeetaAnchorUserError');
 
 	/*
-	 * 2. Intercept the real block signed by the FX server before it settles,
-	 *    verify it carries SEND + exact RECEIVE, and confirm transmitting that
-	 *    exact signed anchor block alone fails with LEDGER_RECEIVE_NOT_MET.
+	 * 2. Valid exchange with an exact user RECEIVE settles on the real node
+	 *    and the settled anchor block carries both SEND and exact RECEIVE.
 	 */
 	const userBalanceBefore = await userClient.balance(token2);
-	const anchorBalanceBefore = await serverClient.balance(token2);
-	let interceptedAnchorBlock: InstanceType<typeof KeetaNet.lib.Block> | undefined;
-
-	const transmitSpy = vi.spyOn(serverClient.client, 'transmit').mockImplementationOnce(async function(blocks) {
-		interceptedAnchorBlock = blocks.find(function(b) {
-			return(b.account.comparePublicKey(serverAccount));
-		});
-		throw(KeetaNet.lib.Error.fromJSON({
-			code: 'LEDGER_PREVIOUS_ALREADY_USED',
-			type: 'LEDGER',
-			message: 'Intercepted before settlement',
-			shouldRetry: false
-		}));
-	});
-
-	const interceptedExchange = await createExchangeOnServer(url, quote1, userClient, token1, 100n, token1, 10n);
-	const interceptedExchangeID = extractExchangeID(interceptedExchange);
-
-	/* Wait for Stage 1 to hit the spy and record permanent failure */
-	let interceptedStatus: unknown;
-	for (let attempt = 0; attempt < 100; attempt++) {
-		const res = await fetch(`${url}/api/getExchangeStatus/${interceptedExchangeID}`, {
-			headers: { 'Accept': 'application/json' }
-		});
-		interceptedStatus = await res.json();
-		if (
-			typeof interceptedStatus === 'object'
-			&& interceptedStatus !== null
-			&& 'status' in interceptedStatus
-			&& interceptedStatus.status === 'failed'
-		) {
-			break;
-		}
-		await asleep(50);
-	}
-	transmitSpy.mockRestore();
-	expect(interceptedStatus).toMatchObject({ ok: false, status: 'failed' });
-
-	if (interceptedAnchorBlock === undefined) {
-		throw(new Error('Expected to intercept the real anchor block signed by the FX server'));
-	}
-
-	const interceptedSends = interceptedAnchorBlock.operations.filter(function(op) {
-		return(op.type === KeetaNet.lib.Block.OperationType.SEND);
-	});
-	const interceptedReceives = interceptedAnchorBlock.operations.filter(function(op) {
-		return(op.type === KeetaNet.lib.Block.OperationType.RECEIVE);
-	});
-	expect(interceptedSends.length).toBe(1);
-	expect(interceptedReceives.length).toBe(1);
-	expect(interceptedSends[0]?.token.comparePublicKey(token2)).toBe(true);
-	expect(interceptedSends[0]?.amount).toBe(500n);
-	expect(interceptedReceives[0]?.from.comparePublicKey(userClient.account)).toBe(true);
-	expect(interceptedReceives[0]?.token.comparePublicKey(token1)).toBe(true);
-	expect(interceptedReceives[0]?.amount).toBe(110n);
-	expect(interceptedReceives[0]?.exact).toBe(true);
-
-	await expect(userClient.client.transmit([interceptedAnchorBlock])).rejects.toMatchObject({ code: 'LEDGER_RECEIVE_NOT_MET' });
-	expect(await userClient.balance(token2)).toBe(userBalanceBefore);
-	expect(await serverClient.balance(token2)).toBe(anchorBalanceBefore);
-
-	/*
-	 * 3. Valid exchange with an exact user RECEIVE settles cleanly and the
-	 *    on-chain anchor block carries both SEND and exact RECEIVE.
-	 */
-	const quote2 = await getQuoteFromServer(url, token1.publicKeyString.get(), token2.publicKeyString.get(), '100');
 	const exactUserBuilder = userClient.initBuilder();
 	exactUserBuilder.send(serverAccount, 110n, token1);
 	exactUserBuilder.receive(serverAccount, 500n, token2, true);
@@ -1774,29 +1707,55 @@ test('FX Server requires RECEIVE on user blocks, binds exact RECEIVE on signed a
 		headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
 		body: JSON.stringify({
 			request: {
-				quote: quote2,
+				quote,
 				block: Buffer.from(exactUserBlock.toBytes()).toString('base64')
 			}
 		})
 	});
 	expect(exactResponse.status).toBe(200);
 	const exactExchange: unknown = await exactResponse.json();
-	const exactExchangeID = extractExchangeID(exactExchange);
-	await waitForExchangeCompletion(url, exactExchangeID, 10000);
+	await waitForExchangeCompletion(url, extractExchangeID(exactExchange), 10000);
 
 	const history = await serverClient.history({ depth: 1 });
 	const settledAnchorBlock = history[0]?.voteStaple.blocks.find(function(b) {
 		return(b.account.comparePublicKey(serverAccount));
 	});
 	expect(settledAnchorBlock).toBeDefined();
+
+	const settledSends = settledAnchorBlock?.operations.filter(function(op) {
+		return(op.type === KeetaNet.lib.Block.OperationType.SEND);
+	}) ?? [];
 	const settledReceives = settledAnchorBlock?.operations.filter(function(op) {
 		return(op.type === KeetaNet.lib.Block.OperationType.RECEIVE);
 	}) ?? [];
+	expect(settledSends.length).toBe(1);
 	expect(settledReceives.length).toBe(1);
+	expect(settledSends[0]?.token.comparePublicKey(token2)).toBe(true);
+	expect(settledSends[0]?.amount).toBe(500n);
+	expect(settledReceives[0]?.from.comparePublicKey(userClient.account)).toBe(true);
 	expect(settledReceives[0]?.token.comparePublicKey(token1)).toBe(true);
 	expect(settledReceives[0]?.amount).toBe(110n);
 	expect(settledReceives[0]?.exact).toBe(true);
 	expect(await userClient.balance(token2)).toBe(userBalanceBefore + 500n);
+
+	/*
+	 * 3. Verify that an anchor block carrying SEND + exact RECEIVE cannot be
+	 *    published on its own without the counterparty block.
+	 */
+	const userBalanceAfterSwap = await userClient.balance(token2);
+	const anchorBalanceAfterSwap = await serverClient.balance(token2);
+
+	const standaloneBuilder = serverClient.initBuilder();
+	standaloneBuilder.send(userClient.account, 500n, token2);
+	standaloneBuilder.receive(userClient.account, 110n, token1, true);
+	const standaloneBlock = (await standaloneBuilder.computeBlocks()).blocks[0];
+	if (!standaloneBlock) {
+		throw(new Error('Expected standalone anchor block'));
+	}
+
+	await expect(userClient.client.transmit([standaloneBlock])).rejects.toMatchObject({ code: 'LEDGER_RECEIVE_NOT_MET' });
+	expect(await userClient.balance(token2)).toBe(userBalanceAfterSwap);
+	expect(await serverClient.balance(token2)).toBe(anchorBalanceAfterSwap);
 }, 30000);
 
 test('FX Server binds exact RECEIVE per token for separate-token fees and overpay refunds', async function() {

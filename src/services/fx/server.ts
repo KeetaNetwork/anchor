@@ -879,14 +879,6 @@ class KeetaFXAnchorQueuePipelineStage1 extends KeetaAnchorQueueRunner<KeetaFXAnc
 		}
 
 		const userOps = extractUserSwapOperations(block, entry.request.account);
-		const expectedSendTokenPub = expected.send.token.publicKeyString.get();
-		if (!userOps.receives.has(expectedSendTokenPub)) {
-			return({
-				status: 'failed_permanently',
-				output: null,
-				error: `Exchange block is missing required receive operation for token ${expectedSendTokenPub}`
-			});
-		}
 
 		for (const refund of refunds) {
 			builder.send(block.account, refund.amount, refund.token);

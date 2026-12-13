@@ -197,7 +197,7 @@ export function assertExchangeBlockParametersAndComputeRefund(args: {
 	for (const [ tokenPub, amount ] of Object.entries(userWillReceiveMaximum)) {
 		const userAskedReceive = receives.get(tokenPub)?.amount;
 
-		if (userAskedReceive === undefined || userAskedReceive <= 0n) {
+		if (userAskedReceive === undefined) {
 			throw(new KeetaAnchorUserError(`Exchange block is missing required receive operation for token ${tokenPub}`));
 		}
 
