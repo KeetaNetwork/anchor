@@ -5,6 +5,7 @@
  * ```text
  * keeta-contract build [--manifest-path <Cargo.toml>] [--package <name>]... [--out-dir <dir>]
  * keeta-contract deploy <file.so> [--admin <account>]
+ * keeta-contract upgrade <contract> [<file.so>] [--sequencer <account>] [--admin <account>] [--creates-tokens true|false]
  * keeta-contract call <instruction-json> [--funds <token>=<amount>,...] [--gas-limit <gas>] [--self-publish]
  * keeta-contract account <contract> <id-hex>
  * keeta-contract accounts <contract> [--start-after <id-hex>] [--limit <n>]
@@ -24,6 +25,8 @@
  * fee for calls already final.
  * Representatives check the code when it is deployed, and run the calls;
  * the sequencer orders them, and is named when the contract is deployed.
+ * `upgrade`, signed by the contract's admin (`deploy --admin`), replaces
+ * its code, sequencer or admin; the contract keeps its address and state.
  *
  * Commands that talk to the network read their account and network from
  * the environment: `KEETA_SEED` (hex seed, required), `KEETA_ACCOUNT_INDEX`
@@ -100,7 +103,7 @@ interface Parsed {
 	options: Map<string, string[]>;
 }
 
-const FLAGS = new Set(['manifest-path', 'package', 'out-dir', 'admin', 'funds', 'gas-limit', 'start-after', 'limit', 'port', 'fee-per-call', 'fee-per-gas', 'final-fee-per-call', 'final-fee-per-gas', 'source', 'repository', 'commit', 'data']);
+const FLAGS = new Set(['manifest-path', 'package', 'out-dir', 'admin', 'sequencer', 'creates-tokens','funds', 'gas-limit', 'start-after', 'limit', 'port', 'fee-per-call', 'fee-per-gas', 'final-fee-per-call', 'final-fee-per-gas', 'source', 'repository', 'commit', 'data']);
 /** Options that take no value */
 const SWITCHES = new Set(['verifiable', 'allow-local-sources', 'self-publish']);
 
@@ -371,6 +374,28 @@ export async function runContractsCli(argv: string[], deps: ContractsCliDeps = {
 				const admin = option(parsed, 'admin');
 				const { contracts, provider } = await connect();
 				stdout(toJSON(await contracts.deploy({ code, sequencer: provider, ...(admin !== undefined ? { admin } : {}) })));
+				return(0);
+			}
+			case 'upgrade': {
+				const contract = positional(parsed, 0, 'the contract');
+				const file = parsed.positional[1];
+				const code = file === undefined ? undefined : await readFile(file);
+				const sequencer = option(parsed, 'sequencer');
+				const admin = option(parsed, 'admin');
+				const tokens = option(parsed, 'creates-tokens');
+				if (tokens !== undefined && tokens !== 'true' && tokens !== 'false') {
+					throw(new UsageError('--creates-tokens is true or false'));
+				}
+				if (code === undefined && sequencer === undefined && admin === undefined && tokens === undefined) {
+					throw(new UsageError('upgrade takes new code (a .so file), --sequencer, --admin or --creates-tokens'));
+				}
+				stdout(toJSON(await (await reader()).upgrade({
+					contract,
+					...(code !== undefined ? { code } : {}),
+					...(sequencer !== undefined ? { sequencer } : {}),
+					...(admin !== undefined ? { admin } : {}),
+					...(tokens !== undefined ? { createsTokens: tokens === 'true' } : {})
+				})));
 				return(0);
 			}
 			case 'call': {
