@@ -2016,9 +2016,18 @@ test('FX Server refuses quotes older than fx.maxQuoteAgeMs and never publishes a
 	expect(staleError).toHaveProperty('name', 'KeetaFXAnchorQuoteValidationFailedError');
 	expect(staleError).toHaveProperty('error', 'Quote has expired');
 
-	const freshResponse = await postExchange(await quoteIssuedAt(new Date(Date.now() - 30_000)), await computeSwapBlock());
+	const freshQuote = await quoteIssuedAt(new Date(Date.now() - 30_000));
+	const freshResponse = await postExchange(freshQuote, await computeSwapBlock());
 	expect(freshResponse.status).toBe(200);
-	const freshEntry = await settle(ConvertStringToRequestID(extractExchangeID(await freshResponse.json())));
+	const freshID = ConvertStringToRequestID(extractExchangeID(await freshResponse.json()));
+
+	/*
+	 * The queued exchange carries the quote's expiry: signing time plus the limit
+	 */
+	const queuedFresh = await server.pipeline.get(freshID);
+	expect(queuedFresh?.request.quoteExpiresAt?.valueOf()).toBe(new Date(freshQuote.signed.timestamp).valueOf() + 60_000);
+
+	const freshEntry = await settle(freshID);
 	expect(freshEntry.status).toBe('completed');
 	expect(await userClient.balance(token2)).toBe(500n);
 
