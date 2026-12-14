@@ -129,7 +129,7 @@ const isKeetaKYCAnchorGetCertificateResponse = createIs<KeetaKYCAnchorGetCertifi
 const isKeetaKYCAnchorGetVerificationStatusResponse = createIs<KeetaKYCAnchorGetVerificationStatusResponse>();
 const isKeetaKYCAnchorGetVerificationURLResponse = createIs<KeetaKYCAnchorGetVerificationURLResponse>();
 
-async function getEndpoints(resolver: Resolver, request: Pick<KeetaKYCAnchorCreateVerificationRequest, 'countryCodes' | 'entityType'>): Promise<GetEndpointsResult | null> {
+async function getEndpoints(resolver: Resolver, request: Pick<KeetaKYCAnchorCreateVerificationRequest, 'countryCodes' | 'entityType'>, logger?: Logger): Promise<GetEndpointsResult | null> {
 	const response = await resolver.lookup('kyc', {
 		countryCodes: request.countryCodes,
 		...(request.entityType !== undefined ? { entityType: request.entityType } : {})
@@ -147,12 +147,22 @@ async function getEndpoints(resolver: Resolver, request: Pick<KeetaKYCAnchorCrea
 		let countryCodes: CurrencyInfo.Country[] | undefined;
 		if (countryCodesPromises !== undefined) {
 			const countryCodesResults = await Promise.allSettled(countryCodesPromises);
-			countryCodes = countryCodesResults.map(function(result) {
+
+			/*
+			 * Skip any country code this SDK cannot parse, the same
+			 * way the resolver does when listing supported countries,
+			 * so the provider can still be used for the codes it
+			 * publishes that are recognized.
+			 */
+			countryCodes = [];
+			for (const result of countryCodesResults) {
 				if (result.status === 'fulfilled') {
-					return(result.value);
+					countryCodes.push(result.value);
+					continue;
 				}
-				throw(result.reason);
-			});
+
+				logger?.debug(`Ignoring invalid country code from KYC provider ${id}:`, result.reason);
+			}
 		}
 
 		const operations = await serviceInfo.operations('object');
@@ -396,7 +406,7 @@ class KeetaKYCAnchorClient {
 		const endpoints = await getEndpoints(this.resolver, {
 			countryCodes: unsignedRequest.countryCodes,
 			entityType: unsignedRequest.entityType ?? 'individual'
-		});
+		}, this.logger);
 		if (endpoints === null) {
 			throw(new Error('No KYC endpoints found for the given criteria'));
 		}
@@ -461,7 +471,7 @@ class KeetaKYCAnchorClient {
 	}
 
 	async getCertificates(providerID: ProviderID, request: Pick<KeetaKYCAnchorCreateVerificationRequest, 'countryCodes' | 'entityType'> & { id: RequestID; account: SignableAccount; }): Promise<KeetaKYCAnchorClientGetCertificateResponse> {
-		const endpoints = await getEndpoints(this.resolver, request);
+		const endpoints = await getEndpoints(this.resolver, request, this.logger);
 		if (endpoints === null) {
 			throw(new Error('No KYC endpoints found for the given criteria'));
 		}
@@ -543,7 +553,7 @@ class KeetaKYCAnchorClient {
 	}
 
 	async getVerificationStatus(providerID: ProviderID, request: Pick<KeetaKYCAnchorCreateVerificationRequest, 'countryCodes' | 'entityType'> & { id: RequestID; account: SignableAccount; }): Promise<KeetaKYCAnchorClientGetVerificationStatusResponse> {
-		const endpoints = await getEndpoints(this.resolver, request);
+		const endpoints = await getEndpoints(this.resolver, request, this.logger);
 		if (endpoints === null) {
 			throw(new Error('No KYC endpoints found for the given criteria'));
 		}
@@ -597,7 +607,7 @@ class KeetaKYCAnchorClient {
 	 * Get a new link to continue an existing verification, or null if the provider does not offer one
 	 */
 	async getVerificationURL(providerID: ProviderID, request: Pick<KeetaKYCAnchorCreateVerificationRequest, 'countryCodes' | 'entityType'> & { id: RequestID; account: SignableAccount; }): Promise<URL | null> {
-		const endpoints = await getEndpoints(this.resolver, request);
+		const endpoints = await getEndpoints(this.resolver, request, this.logger);
 		if (endpoints === null) {
 			throw(new Error('No KYC endpoints found for the given criteria'));
 		}
