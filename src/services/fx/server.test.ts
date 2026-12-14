@@ -7,8 +7,10 @@ import { AnchorExternalBuilder } from '../../lib/anchor-external.js';
 import crypto from '../../lib/utils/crypto.js';
 import { createNodeAndClient } from '../../lib/utils/tests/node.js';
 import { KeetaAnchorQueueStorageDriverMemory } from '../../lib/queue/index.js';
+import { ConvertStringToRequestID } from '../../lib/queue/internal.js';
 import { asleep } from '../../lib/utils/asleep.js';
 import { Buffer } from '../../lib/utils/buffer.js';
+import * as Signing from '../../lib/utils/signing.js';
 
 const DEBUG = false;
 const TestLogger = DEBUG ? console : undefined;
@@ -1890,3 +1892,185 @@ test('FX Server binds exact RECEIVE per token for separate-token fees and overpa
 	expect(await userClient.balance(token1)).toBe(userToken1Before - 110n);
 	expect(await userClient.balance(token2)).toBe(userToken2Before + 500n);
 }, 30000);
+
+test('FX Server refuses quotes older than fx.maxQuoteAgeMs and never publishes a queued exchange whose quote expired', async function() {
+	await using harness = await createFXTestHarness(1);
+	const { serverAccount, serverClient, token1, token2, userClients } = harness;
+	const userClient = userClients[0];
+	if (userClient === undefined) {
+		throw(new Error('Missing user client'));
+	}
+
+	const fx = {
+		getConversionRateAndFee: async function() {
+			return({
+				account: serverAccount,
+				convertedAmount: 500n,
+				cost: { amount: 0n, token: token1 }
+			});
+		}
+	};
+
+	/*
+	 * The limit can only shorten the life of a quote signature
+	 */
+	for (const maxQuoteAgeMs of [0, -1, 1.5, Signing.DEFAULT_MAX_SKEW_MS + 1]) {
+		expect(function() {
+			harness.createServer({ ...fx, maxQuoteAgeMs });
+		}).toThrow('fx.maxQuoteAgeMs must be a whole number of milliseconds');
+	}
+	expect(harness.createServer(fx).maxQuoteAgeMs).toBe(Signing.DEFAULT_MAX_SKEW_MS);
+
+	await using server = harness.createServer({ ...fx, maxQuoteAgeMs: 60_000 }, {
+		storage: {
+			queue: new KeetaAnchorQueueStorageDriverMemory({ id: 'fx-quote-expiry-test' }),
+			autoRun: false
+		}
+	});
+	await server.start();
+	const url = server.url;
+
+	/*
+	 * A quote this server issued at `issuedAt`, signed by the server's own
+	 * quote signer over the same fields as /api/getQuote
+	 */
+	async function quoteIssuedAt(issuedAt: Date) {
+		const unsigned = {
+			request: { from: token1.publicKeyString.get(), to: token2.publicKeyString.get(), amount: '100', affinity: 'from' as const },
+			account: serverAccount.publicKeyString.get(),
+			convertedAmount: '500',
+			cost: { token: token1.publicKeyString.get(), amount: '0' }
+		};
+		const signed = await Signing.SignData(serverAccount, [
+			unsigned.request.from,
+			unsigned.request.to,
+			unsigned.request.amount,
+			unsigned.request.affinity,
+			unsigned.account,
+			unsigned.convertedAmount,
+			unsigned.cost.token,
+			unsigned.cost.amount
+		], undefined, issuedAt);
+
+		return({ ...unsigned, signed });
+	}
+
+	async function computeSwapBlock() {
+		if (userClient === undefined) {
+			throw(new Error('Missing user client'));
+		}
+		const builder = userClient.initBuilder();
+		builder.receive(serverAccount, 500n, token2);
+		builder.send(serverAccount, 100n, token1);
+		const computed = await builder.computeBlocks();
+		const block = computed.blocks[0];
+		if (!block) {
+			throw(new Error('No block computed'));
+		}
+		return(block);
+	}
+
+	async function postExchange(quote: unknown, block: InstanceType<typeof KeetaNet.lib.Block>) {
+		return(await fetch(`${url}/api/createExchange`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+			body: JSON.stringify({
+				request: {
+					quote: quote,
+					block: Buffer.from(block.toBytes()).toString('base64')
+				}
+			})
+		}));
+	}
+
+	/*
+	 * Run the queue until the exchange leaves the pending states
+	 */
+	async function settle(exchangeID: Parameters<typeof server.pipeline.get>[0]) {
+		for (let attempt = 0; attempt < 20; attempt++) {
+			await server.pipeline.run({ timeoutMs: 5000 });
+			const entry = await server.pipeline.get(exchangeID);
+			if (entry === null) {
+				throw(new Error(`Exchange ${String(exchangeID)} not found`));
+			}
+			if (entry.status !== 'pending' && entry.status !== 'processing') {
+				return(entry);
+			}
+		}
+
+		throw(new Error(`Exchange ${String(exchangeID)} did not settle`));
+	}
+
+	const expected = {
+		receive: { token: token1, amount: 100n },
+		send: { token: token2, amount: 500n }
+	};
+
+	/*
+	 * A quote older than the limit is refused, even though its signature
+	 * is still valid; one inside the limit is accepted and settles
+	 */
+	const staleResponse = await postExchange(await quoteIssuedAt(new Date(Date.now() - 90_000)), await computeSwapBlock());
+	expect(staleResponse.status).toBe(400);
+	const staleError: unknown = await staleResponse.json();
+	expect(staleError).toHaveProperty('name', 'KeetaFXAnchorQuoteValidationFailedError');
+	expect(staleError).toHaveProperty('error', 'Quote has expired');
+
+	const freshQuote = await quoteIssuedAt(new Date(Date.now() - 30_000));
+	const freshResponse = await postExchange(freshQuote, await computeSwapBlock());
+	expect(freshResponse.status).toBe(200);
+	const freshID = ConvertStringToRequestID(extractExchangeID(await freshResponse.json()));
+
+	/*
+	 * The queued exchange carries the quote's expiry: signing time plus the limit
+	 */
+	const queuedFresh = await server.pipeline.get(freshID);
+	expect(queuedFresh?.request.quoteExpiresAt?.valueOf()).toBe(new Date(freshQuote.signed.timestamp).valueOf() + 60_000);
+
+	const freshEntry = await settle(freshID);
+	expect(freshEntry.status).toBe('completed');
+	expect(await userClient.balance(token2)).toBe(500n);
+
+	/*
+	 * A queued exchange whose quote expired while it waited fails without
+	 * publishing anything
+	 */
+	const lpToken2Before = await serverClient.balance(token2);
+	const expiredBlock = await computeSwapBlock();
+	const expiredID = await server.pipeline.add({
+		account: serverAccount,
+		block: expiredBlock,
+		request: { from: token1.publicKeyString.get(), to: token2.publicKeyString.get(), amount: '100', affinity: 'from' },
+		expected: expected,
+		quoteExpiresAt: new Date(Date.now() - 1)
+	});
+	const expiredEntry = await settle(expiredID);
+	expect(expiredEntry.status).toBe('failed_permanently');
+	expect(expiredEntry.lastError).toMatch(/^Quote expired at /);
+	expect(await userClient.block(expiredBlock.hash)).toBeNull();
+	expect(await userClient.balance(token2)).toBe(500n);
+	expect(await serverClient.balance(token2)).toBe(lpToken2Before);
+
+	/*
+	 * A swap that reached the network is reported as completed, even when
+	 * its quote has expired by the time the queue looks at it again
+	 */
+	const publishedBlock = await computeSwapBlock();
+	const publishedID = await server.pipeline.add({
+		account: serverAccount,
+		block: publishedBlock,
+		request: { from: token1.publicKeyString.get(), to: token2.publicKeyString.get(), amount: '100', affinity: 'from' },
+		expected: expected
+	});
+	expect((await settle(publishedID)).status).toBe('completed');
+
+	const republishedID = await server.pipeline.add({
+		account: serverAccount,
+		block: publishedBlock,
+		request: { from: token1.publicKeyString.get(), to: token2.publicKeyString.get(), amount: '100', affinity: 'from' },
+		expected: expected,
+		quoteExpiresAt: new Date(Date.now() - 1)
+	});
+	expect((await settle(republishedID)).status).toBe('completed');
+	expect(await userClient.balance(token2)).toBe(1000n);
+}, 60000);
