@@ -3,7 +3,9 @@ import type {
 	KeetaUsernameAnchorClaimResponseJSON,
 	KeetaUsernameAnchorReleaseResponseJSON,
 	KeetaUsernameAnchorSearchResponseJSON,
-	KeetaUsernameAnchorResolveResponseJSON
+	KeetaUsernameAnchorResolveResponseJSON,
+	KeetaUsernameAnchorListResponseJSON,
+	KeetaUsernameAnchorChangesResponseJSON
 } from './common.ts';
 import type { AccountPublicKeyString, IdentifierPublicKeyString } from '@keetanetwork/keetanet-client/lib/account.js';
 
@@ -11,6 +13,8 @@ export const isKeetaUsernameAnchorResolveResponseJSON: (input: unknown) => input
 export const isKeetaUsernameAnchorClaimResponseJSON: (input: unknown) => input is KeetaUsernameAnchorClaimResponseJSON = createIs<KeetaUsernameAnchorClaimResponseJSON>();
 export const isKeetaUsernameAnchorReleaseResponseJSON: (input: unknown) => input is KeetaUsernameAnchorReleaseResponseJSON = createIs<KeetaUsernameAnchorReleaseResponseJSON>();
 export const isKeetaUsernameAnchorSearchResponseJSON: (input: unknown) => input is KeetaUsernameAnchorSearchResponseJSON = createIs<KeetaUsernameAnchorSearchResponseJSON>();
+export const isKeetaUsernameAnchorListResponseJSON: (input: unknown) => input is KeetaUsernameAnchorListResponseJSON = createIs<KeetaUsernameAnchorListResponseJSON>();
+export const isKeetaUsernameAnchorChangesResponseJSON: (input: unknown) => input is KeetaUsernameAnchorChangesResponseJSON = createIs<KeetaUsernameAnchorChangesResponseJSON>();
 
 type PublicKeyString = IdentifierPublicKeyString | AccountPublicKeyString;
 export const isKeetaNetPublicKeyString: (input: unknown) => input is PublicKeyString = createIs<PublicKeyString>();
