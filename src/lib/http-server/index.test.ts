@@ -262,6 +262,33 @@ test('Basic Functionality', async function() {
 				error: 'This is a user error'
 			}
 		}, {
+			method: 'POST',
+			path: '/api/3',
+			body: '{not json',
+			statusCode: 400,
+			responseMatch: {
+				ok: false,
+				error: 'Invalid JSON data'
+			}
+		}, {
+			method: 'POST',
+			path: '/api/3',
+			body: '{"data":',
+			statusCode: 400,
+			responseMatch: {
+				ok: false,
+				error: 'Invalid JSON data'
+			}
+		}, {
+			method: 'POST',
+			path: '/api/3',
+			body: '',
+			statusCode: 400,
+			responseMatch: {
+				ok: false,
+				error: 'Invalid JSON data'
+			}
+		}, {
 			method: 'GET',
 			path: '/binary-data',
 			statusCode: 200,
