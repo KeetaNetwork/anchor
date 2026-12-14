@@ -41,7 +41,7 @@ import type { JSONSerializable, ToJSONSerializable } from '../../lib/utils/json.
 import { assertNever } from '../../lib/utils/never.js';
 import type { DeepRequired } from '../../lib/utils/types.ts';
 import * as typia from 'typia';
-import { assertExchangeBlockParametersAndComputeRefund, convertQuoteToExpectedSwapWithoutCost } from './util.js';
+import { assertExchangeBlockParametersAndComputeRefund, convertQuoteToExpectedSwapWithoutCost, extractUserSwapOperations } from './util.js';
 import type { RefundValue } from './util.js';
 import { AsyncDisposableStack } from '../../lib/utils/defer.js';
 import { asleep } from '../../lib/utils/asleep.js';
@@ -875,17 +875,22 @@ class KeetaFXAnchorQueuePipelineStage1 extends KeetaAnchorQueueRunner<KeetaFXAnc
 			});
 			refunds = refundResult.refunds;
 
-			for (const refund of refunds) {
-				builder.send(block.account, refund.amount, refund.token);
-			}
-
 			expected = convertQuoteToExpectedSwapWithoutCost({ quote, request });
+		}
+
+		const userOps = extractUserSwapOperations(block, entry.request.account);
+
+		for (const refund of refunds) {
+			builder.send(block.account, refund.amount, refund.token);
 		}
 
 		builder.send(block.account, expected.send.amount, expected.send.token);
 
-		const sendBlock = await builder.computeBlocks();
+		for (const { token, amount } of userOps.sends.values()) {
+			builder.receive(block.account, amount, token, true);
+		}
 
+		const sendBlock = await builder.computeBlocks();
 		const swapBlocks = [ ...sendBlock.blocks, block ];
 
 		const publishOptions: Parameters<typeof userClient.client.transmit>[1] = {};

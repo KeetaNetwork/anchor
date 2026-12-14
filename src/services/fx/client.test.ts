@@ -691,6 +691,7 @@ for (const useDeprecated of [false, true]) {
 			}
 
 			const negativeBalanceSwapBlockBuilder = client.initBuilder();
+			negativeBalanceSwapBlockBuilder.receive(quote.quote.account, quote.quote.convertedAmount, quote.quote.request.to);
 			negativeBalanceSwapBlockBuilder.send(quote.quote.account, swapValue, quote.quote.request.from);
 			negativeBalanceSwapBlockBuilder.send(quote.quote.account, quote.quote.cost.amount, quote.quote.cost.token);
 			const computeResult = await negativeBalanceSwapBlockBuilder.computeBlocks();
@@ -1395,6 +1396,13 @@ test('FX Server Estimate to Exchange Test', async function() {
 						to: userAccount,
 						token: testCurrencyEUR,
 						amount: 1001n
+					},
+					{
+						type: KeetaNet.lib.Block.OperationType.RECEIVE,
+						from: userAccount,
+						token: testCurrencyUSD,
+						amount: 1000n,
+						exact: true
 					}
 				]));
 			} else if (i === 1) {
@@ -2312,6 +2320,7 @@ test('FX Server Queue extensions', async function() {
 	}
 
 	const failureSwapBuilder = client.initBuilder();
+	failureSwapBuilder.receive(failingQuote.quote.account, failingQuote.quote.convertedAmount, failingQuote.quote.request.to);
 	failureSwapBuilder.send(failingQuote.quote.account, userFailureSwapAmount, failingQuote.quote.request.from);
 	if (failingQuote.quote.cost.amount > 0n) {
 		failureSwapBuilder.send(failingQuote.quote.account, failingQuote.quote.cost.amount, failingQuote.quote.cost.token);
