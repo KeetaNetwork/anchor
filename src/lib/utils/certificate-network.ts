@@ -14,15 +14,18 @@ type KeetaNetNetwork = typeof KeetaNet.Client.Config.networksArray[number];
  * Outcome of verifying an account's on-chain cert chain against a trust
  * set:
  *
- * - `'trusted'`: at least one published cert chains to a trusted issuer.
+ * - `'trusted'`: at least one currently valid published cert chains to a
+ *   trusted issuer.
  * - `'no-certs'`: account has no published certificates.
- * - `'untrusted'`: certs exist but none chain to a trusted issuer.
+ * - `'untrusted'`: certs exist but none is both currently valid and
+ *   chained to a trusted issuer.
  */
 export type CertificateChainStatus = 'trusted' | 'no-certs' | 'untrusted';
 
 /**
- * Verify that the supplied account has at least one on-chain certificate
- * whose chain terminates at one of the supplied trusted issuers.
+ * Verify that the supplied account has at least one currently valid
+ * on-chain certificate whose chain terminates at one of the supplied
+ * trusted issuers.
  */
 export async function verifyAccountCertificateChain(args: {
 	account: KeetaNetAccount;
@@ -57,7 +60,7 @@ export async function verifyAccountCertificateChain(args: {
 			continue;
 		}
 
-		if (candidate.trusted) {
+		if (candidate.trusted && candidate.checkValid()) {
 			return('trusted');
 		}
 	}
