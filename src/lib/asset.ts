@@ -21,7 +21,7 @@ export type TokenSearchCanonical = TokenPublicKeyString;
 type ChainAssetType = {
 	evm: HexString;
 } & {
-	[K in 'solana' | 'bitcoin' | 'tron']: string;
+	[K in 'solana' | 'bitcoin' | 'tron' | 'monero']: string;
 }
 
 export type ExternalChainLocationType = Exclude<ChainLocationType, 'keeta'>;
@@ -33,6 +33,7 @@ export type EVMAsset = ExternalChainAsset<'evm'>;
 export type TronAsset = ExternalChainAsset<'tron'>;
 export type SolanaAsset = ExternalChainAsset<'solana'>;
 export type BitcoinAsset = ExternalChainAsset<'bitcoin'>;
+export type MoneroAsset = ExternalChainAsset<'monero'>;
 export type ChainAssetString = ExternalChainAsset | TokenPublicKeyString;
 export type MovableAssetSearchInput = CurrencySearchInput | TokenSearchInput | ChainAssetString;
 export type MovableAssetSearchCanonical = CurrencySearchCanonical | TokenSearchCanonical | ChainAssetString;
@@ -159,6 +160,10 @@ export function isBitcoinAsset(input: unknown): input is BitcoinAsset {
 	return(typeof input === 'string' && input.startsWith('bitcoin:'));
 }
 
+export function isMoneroAsset(input: unknown): input is MoneroAsset {
+	return(typeof input === 'string' && input.startsWith('monero:'));
+}
+
 // XXX:TODO We should eventually refactor these to be shared between location and asset, so we can have one source of truth per location
 export function isExternalChainAsset<T extends ExternalChainLocationType = ExternalChainLocationType>(input: unknown, type?: T): input is ExternalChainAsset<T> {
 	const checks: {
@@ -167,7 +172,8 @@ export function isExternalChainAsset<T extends ExternalChainLocationType = Exter
 		evm: isEVMAsset,
 		solana: isSolanaAsset,
 		tron: isTronAsset,
-		bitcoin: isBitcoinAsset
+		bitcoin: isBitcoinAsset,
+		monero: isMoneroAsset
 	};
 
 	if (type) {
