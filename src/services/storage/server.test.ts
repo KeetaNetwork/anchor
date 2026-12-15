@@ -13,6 +13,7 @@ import { getKeetaStorageAnchorGetRequestSigningData, getKeetaStorageAnchorSearch
 import { EncryptedContainer } from '../../lib/encrypted-container.js';
 import { Buffer, bufferToArrayBuffer, arrayBufferLikeToBuffer } from '../../lib/utils/buffer.js';
 import { TestPathPolicy, testPathPolicy, testMetadata } from './test-utils.js';
+import { sendJSON } from '../../lib/utils/tests/http.js';
 
 // #region Test Harness
 
@@ -119,7 +120,7 @@ describe('Storage Server', function() {
 				method: 'POST' as const,
 				headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
 				body: JSON.stringify({}),
-				expectedStatus: 500,
+				expectedStatus: 400,
 				verifyOkIsFalse: true
 			},
 			{
@@ -1143,4 +1144,43 @@ describe('Storage Server', function() {
 		});
 	});
 
+	test('answers 400 naming the field for a request body that fails the type check', function() {
+		return(withServer(async function({ url }) {
+			const userAccount = KeetaNet.lib.Account.fromSeed(KeetaNet.lib.Account.generateRandomSeed(), 0);
+
+			expect(await sendJSON(new URL(`/api/metadata/user/${userAccount.publicKeyString.get()}/file.txt`, url), { tags: 5, visibility: 'public' }, 'PUT')).toMatchObject({
+				status: 400,
+				body: {
+					ok: false,
+					name: 'KeetaAnchorUserValidationError',
+					data: { fields: [{ path: 'tags', receivedValue: 5 }] }
+				}
+			});
+
+			expect(await sendJSON(new URL('/api/search', url), { criteria: 5 })).toMatchObject({
+				status: 400,
+				body: {
+					ok: false,
+					name: 'KeetaAnchorUserValidationError',
+					data: { fields: [{ path: 'criteria', receivedValue: 5 }] }
+				}
+			});
+
+			/* A well-formed body whose signed field carries an extra key fails the
+			 * dedicated HTTP signed-field check inside verifyBodyAuth, which also
+			 * answered 500 before. */
+			expect(await sendJSON(new URL('/api/search', url), {
+				account: userAccount.publicKeyString.get(),
+				signed: { nonce: 'n', timestamp: 't', signature: 's', extra: 1 },
+				criteria: {}
+			})).toMatchObject({
+				status: 400,
+				body: {
+					ok: false,
+					name: 'KeetaAnchorUserValidationError',
+					data: { fields: [{ path: 'extra' }] }
+				}
+			});
+		}));
+	});
 });

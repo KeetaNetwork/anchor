@@ -27,7 +27,7 @@ import type { ServiceMetadata, ServiceMetadataAuthenticationType } from '../../l
 import type { Routes } from '../../lib/http-server/index.ts';
 import { KeetaAnchorMetadataServer } from '../../lib/anchor-metadata-server.js';
 import { KeetaAnchorUserError, KeetaAnchorUserValidationError } from '../../lib/error.js';
-import { verifyBodyAuth } from '../../lib/http-server/common.js';
+import { assertUserInput, verifyBodyAuth } from '../../lib/http-server/common.js';
 import { verifySignedRequest } from '../../lib/http-server/request-signing.js';
 
 function normalizeUsernamePattern(pattern: string | RegExp): RegExp {
@@ -183,7 +183,7 @@ export class KeetaNetUsernameAnchorHTTPServer extends KeetaAnchorMetadataServer<
 		const claimHandler = this.usernames.claim;
 		if (claimHandler) {
 			routes['POST /api/claim'] = async (_params, body, _ignore_headers, url) => {
-				const raw = assertKeetaUsernameAnchorClaimRequestJSON(body);
+				const raw = assertUserInput(assertKeetaUsernameAnchorClaimRequestJSON, body);
 
 				this.#assertProviderIssuedNameValid(raw.username);
 
@@ -243,7 +243,7 @@ export class KeetaNetUsernameAnchorHTTPServer extends KeetaAnchorMetadataServer<
 		const releaseHandler = this.usernames.releaseUsername;
 		if (releaseHandler) {
 			routes['POST /api/release'] = async (_params, body, _ignore_headers, url) => {
-				const raw = assertKeetaUsernameAnchorReleaseRequestJSON(body);
+				const raw = assertUserInput(assertKeetaUsernameAnchorReleaseRequestJSON, body);
 				const account = await verifyBodyAuth(this.requestAuthContext('POST', url, body), raw, function(req) {
 					return(getUsernameReleaseSignable({ account: KeetaNet.lib.Account.toAccount(req.account) }));
 				}, this.resolvedCertificateChainRequirement);

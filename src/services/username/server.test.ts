@@ -3,6 +3,7 @@ import { KeetaNet } from '../../client/index.js';
 import { KeetaNetUsernameAnchorHTTPServer } from './server.js';
 import { USERNAME_MAX_LENGTH, getUsernameClaimSignable, getUsernameReleaseSignable, getUsernameTransferSignable } from './common.js';
 import { signRequest } from '../../lib/http-server/request-signing.js';
+import { sendJSON } from '../../lib/utils/tests/http.js';
 
 const DEBUG = false;
 const logger = DEBUG ? console : undefined;
@@ -294,6 +295,45 @@ test('username server accepts a transfer authorization and a release once, and o
 	expect(invalidReleaseResponse.status).toBeGreaterThanOrEqual(400);
 	expect(invalidReleaseResponse.status).toBeLessThan(600);
 	expect(releaseCalls).toBe(1);
+}, 10_000);
+
+test('username server answers 400 naming the field for a request body that fails the type check', async () => {
+	const account = KeetaNet.lib.Account.fromSeed(KeetaNet.lib.Account.generateRandomSeed(), 0);
+
+	await using server = new KeetaNetUsernameAnchorHTTPServer({
+		logger: logger,
+		usernames: {
+			async resolveUsername() { return(null); },
+			async resolveAccount() { return(null); },
+			async claim() { return({ ok: true }); },
+			async releaseUsername() { return({ ok: true }); }
+		}
+	});
+
+	await server.start();
+	const baseURL = new URL(server.url);
+
+	const claimSigned = await signRequest(account.assertAccount(), { method: 'POST', url: new URL('/api/claim', baseURL) }, getUsernameClaimSignable({ username: 'alice', account }));
+
+	/* An extra key */
+	expect(await sendJSON(new URL('/api/claim', baseURL), { username: 'alice', account: account.publicKeyString.get(), signed: claimSigned, extra: true })).toMatchObject({
+		status: 400,
+		body: {
+			ok: false,
+			name: 'KeetaAnchorUserValidationError',
+			data: { fields: [{ path: 'extra' }] }
+		}
+	});
+
+	/* A field of the wrong type */
+	expect(await sendJSON(new URL('/api/release', baseURL), { account: account.publicKeyString.get(), signed: 'not-signed' })).toMatchObject({
+		status: 400,
+		body: {
+			ok: false,
+			name: 'KeetaAnchorUserValidationError',
+			data: { fields: [{ path: 'signed', receivedValue: 'not-signed' }] }
+		}
+	});
 }, 10_000);
 
 test('username server metadata exposes unencoded resolve URI template', async () => {

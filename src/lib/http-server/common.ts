@@ -1,7 +1,7 @@
 import type { Account } from "@keetanetwork/keetanet-client/lib/account.js";
 import type { ResolvedCertificateChainRequirement } from "../utils/certificate-network.js";
 import type { Signable } from "../utils/signing.js";
-import { KeetaAnchorUserError } from "../error.js";
+import { KeetaAnchorUserError, KeetaAnchorUserValidationError } from "../error.js";
 import * as KeetaNet from "@keetanetwork/keetanet-client";
 import { assertAccountCertificateChain } from "../utils/certificate-network.js";
 import { createAssertEquals } from "typia";
@@ -20,6 +20,23 @@ export type HTTPSignedField = {
 };
 
 export const assertHTTPSignedField: (input: unknown) => HTTPSignedField = createAssertEquals<HTTPSignedField>();
+
+/**
+ * Run a typia assertion on user-supplied input, turning a type guard
+ * failure into a {@link KeetaAnchorUserValidationError} so the HTTP
+ * server answers 400 with the offending field instead of 500.
+ */
+export function assertUserInput<T>(assert: (input: unknown) => T, input: unknown): T {
+	try {
+		return(assert(input));
+	} catch (error) {
+		if (KeetaAnchorUserValidationError.isTypeGuardErrorLike(error)) {
+			throw(KeetaAnchorUserValidationError.fromTypeGuardError(error));
+		}
+
+		throw(error);
+	}
+}
 
 export interface HTTPSignedFieldURLParameters {
 	signedField: HTTPSignedField;
@@ -116,7 +133,7 @@ export async function verifyBodyAuth<T extends { account?: string; signed?: unkn
 	const account = KeetaNet.lib.Account.fromPublicKeyString(request.account).assertAccount();
 
 	const signable = getSigningData(request);
-	const signed = assertHTTPSignedField(request.signed);
+	const signed = assertUserInput(assertHTTPSignedField, request.signed);
 	const valid = await verifyRequestSignature(account, context, signable, signed);
 	if (!valid) {
 		throw(new KeetaAnchorUserError('Invalid signature'));

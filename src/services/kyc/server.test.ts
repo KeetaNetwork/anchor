@@ -7,6 +7,7 @@ import { createNodeAndClient } from '../../lib/utils/tests/node.js';
 import Resolver from '../../lib/resolver.js';
 import { addSignatureToURL } from '../../lib/http-server/common.js';
 import { signRequest } from '../../lib/http-server/request-signing.js';
+import { sendJSON } from '../../lib/utils/tests/http.js';
 
 test('KYC Anchor HTTP Server', async function() {
 	const signer = KeetaNet.lib.Account.fromSeed(KeetaNet.lib.Account.generateRandomSeed(), 0);
@@ -123,6 +124,17 @@ test('KYC Anchor HTTP Server', async function() {
 	expect(homeResponse.status).toBe(200);
 	const homeText = await homeResponse.text();
 	expect(homeText).toBe('<html><body>Hello World</body></html>');
+
+	/*
+	 * A request that fails the type check answers 400, not 500
+	 */
+	expect(await sendJSON(new URL('/api/createVerification', server.url), { request: { countryCodes: 5 }})).toMatchObject({
+		status: 400,
+		body: {
+			ok: false,
+			name: 'KeetaAnchorUserValidationError'
+		}
+	});
 });
 
 test('KYC Anchor HTTP Server - business (KYB) entity type', async function() {
