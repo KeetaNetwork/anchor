@@ -46,7 +46,7 @@ import { KeetaAnchorMetadataServer } from '../../lib/anchor-metadata-server.js';
 import { VerifySignedData } from '../../lib/utils/signing.js';
 import { parseSignatureFromURL, verifyBodyAuth, verifyURLAuth } from '../../lib/http-server/common.js';
 import type { RequestAuthContext } from '../../lib/http-server/request-signing.js';
-import { arrayBufferLikeToBuffer, Buffer } from '../../lib/utils/buffer.js';
+import { arrayBufferLikeToBuffer } from '../../lib/utils/buffer.js';
 import { requiresValidation, findMatchingValidators } from './lib/validators.js';
 import { EncryptedContainer, EncryptedContainerError } from '../../lib/encrypted-container.js';
 import { assertVisibility } from './utils.js';
@@ -856,12 +856,6 @@ export class KeetaNetStorageAnchorHTTPServer extends KeetaAnchorMetadataServer<N
 			const maxExpiresAt = Math.floor(Date.now() / 1000) + quotas.maxSignedUrlTTL;
 			if (expiresAt > maxExpiresAt) {
 				throw(new Errors.SignatureExpired('Signed URL TTL exceeds maximum allowed'));
-			}
-
-			// Pre-validate signature is valid base64 with reasonable length
-			const signatureBuffer = Buffer.from(urlParsed.signedField.signature, 'base64');
-			if (signatureBuffer.length < 64 || signatureBuffer.length > 256) {
-				throw(new Errors.SignatureInvalid('Invalid signature format'));
 			}
 
 			try {

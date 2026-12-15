@@ -50,6 +50,15 @@ export function addSignatureToURL(input: URL | string, data: HTTPSignedFieldURLP
 	return(url);
 }
 
+/* An identifier address or a string that is not an account at all is a user error */
+function parseAccountPublicKey(publicKey: string): Account {
+	try {
+		return(KeetaNet.lib.Account.fromPublicKeyString(publicKey).assertAccount());
+	} catch {
+		throw(new KeetaAnchorUserError('Invalid account public key'));
+	}
+}
+
 export function parseSignatureFromURL(input: URL | string): Partial<HTTPSignedFieldURLParameters> {
 	let url: URL;
 
@@ -87,7 +96,7 @@ export function parseSignatureFromURL(input: URL | string): Partial<HTTPSignedFi
 			return(undefined);
 		}
 
-		return(KeetaNet.lib.Account.fromPublicKeyString(accountParam).assertAccount());
+		return(parseAccountPublicKey(accountParam));
 	})();
 
 	if (account) {
@@ -113,7 +122,7 @@ export async function verifyBodyAuth<T extends { account?: string; signed?: unkn
 		throw(new KeetaAnchorUserError('Authentication required'));
 	}
 
-	const account = KeetaNet.lib.Account.fromPublicKeyString(request.account).assertAccount();
+	const account = parseAccountPublicKey(request.account);
 
 	const signable = getSigningData(request);
 	const signed = assertHTTPSignedField(request.signed);
