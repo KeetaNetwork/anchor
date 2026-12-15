@@ -1,7 +1,7 @@
 import { test, expect } from 'vitest';
 import * as KeetaNetClient from '@keetanetwork/keetanet-client';
 import Resolver from './resolver.js';
-import { KeetaAnchorMetadataServer } from './anchor-metadata-server.js';
+import { KeetaAnchorMetadataServer, verifyMetadataSignature } from './anchor-metadata-server.js';
 import type { KeetaAnchorMetadataServerConfig, SignableServiceMetadata } from './anchor-metadata-server.js';
 import { addSignatureToURL } from './http-server/common.js';
 import { SignData } from './utils/signing.js';
@@ -248,4 +248,37 @@ test('signed serviceMetadata endpoint: verification matrix and resolver round tr
 		/* The nested external URL resolved to the inner endpoint's published metadata */
 		expect(resolved).toEqual({ ...outerMetadata, nested: SERVICE_METADATA });
 	}
+});
+
+test('serviceMetadata refuses an invalid legal.supportURL and signs the normalized one', async function() {
+	const signer = makeAccount().assertAccount();
+
+	for (const invalid of [
+		'http://support.example.com',
+		'javascript:alert(1)',
+		'data:text/html,<script>alert(1)</script>',
+		'not a url',
+		'https://user:pass@support.example.com'
+	]) {
+		await using server = new TestMetadataServer({
+			metadataSigner: signer,
+			metadata: { ...SERVICE_METADATA, legal: { supportURL: invalid }}
+		});
+		await expect(server.serviceMetadata()).rejects.toThrow(/Invalid (supportURL|URL)/);
+	}
+
+	await using server = new TestMetadataServer({
+		metadataSigner: signer,
+		metadata: { ...SERVICE_METADATA, legal: { supportURL: ' https:support.example.com\\help ' }}
+	});
+	const published = await server.serviceMetadata();
+	expect(published.legal?.supportURL).toBe('https://support.example.com/help');
+	if (published.signed === undefined) {
+		throw(new Error('Expected signed metadata'));
+	}
+	expect(await verifyMetadataSignature(signer, published, published.signed)).toBe(true);
+
+	/* The signature covers the normalized supportURL, so the value as configured does not verify */
+	const asConfigured = { ...published, legal: { ...published.legal, supportURL: ' https:support.example.com\\help ' }};
+	expect(await verifyMetadataSignature(signer, asConfigured, published.signed)).toBe(false);
 });
