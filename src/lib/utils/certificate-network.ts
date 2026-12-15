@@ -60,6 +60,12 @@ export async function verifyAccountCertificateChain(args: {
 			continue;
 		}
 
+		/*
+		 * The keetanet-client Certificate constructor runs assertValid()
+		 * before it sets notBefore and notAfter, so it accepts an expired
+		 * or not-yet-valid certificate, and `trusted` only checks the
+		 * chain. Check the dates here until the constructor does.
+		 */
 		if (candidate.trusted && candidate.checkValid()) {
 			return('trusted');
 		}

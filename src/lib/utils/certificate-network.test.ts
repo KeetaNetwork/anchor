@@ -1,4 +1,4 @@
-import { test, expect, vi } from 'vitest';
+import { test, expect } from 'vitest';
 import * as KeetaNet from '@keetanetwork/keetanet-client';
 import {
 	certificateChainConfigFromBundle,
@@ -94,20 +94,16 @@ test('verifyAccountCertificateChain: a certificate stops passing once it expires
 	nodeAndClient.fees.disable();
 
 	const now = Date.now();
-	const leaf = await buildLeaf(10, new Date(now - hourMs), new Date(now + hourMs));
+	const leaf = await buildLeaf(10, new Date(now - hourMs), new Date(now + 5000));
 	await nodeAndClient.userClient.modifyCertificate(KeetaNet.lib.Block.AdjustMethod.ADD, leaf, null);
 
 	const args = { account, client: nodeAndClient.userClient.client, trustedIssuers: [root] };
 	expect(await verifyAccountCertificateChain(args)).toBe('trusted');
 
-	vi.useFakeTimers({ toFake: ['Date'] });
-	try {
-		vi.setSystemTime(now + (2 * hourMs));
-		expect(await verifyAccountCertificateChain(args)).toBe('untrusted');
-	} finally {
-		vi.useRealTimers();
-	}
-});
+	const waitMs = leaf.notAfter.valueOf() - Date.now() + 1000;
+	await new Promise(function(resolve) { setTimeout(resolve, waitMs); });
+	expect(await verifyAccountCertificateChain(args)).toBe('untrusted');
+}, 20000);
 
 test.each([
 	{ name: 'already expired when published', fromHours: -2, toHours: -1 },
@@ -130,30 +126,25 @@ test('verifyAccountCertificateChain: a valid certificate passes after an expired
 	await using nodeAndClient = await createNodeAndClient(account);
 	nodeAndClient.fees.disable();
 
-	const now = Date.now();
-	const expired = await buildLeaf(10, new Date(now - (2 * hourMs)), new Date(now - hourMs));
-	const valid = await buildLeaf(11, new Date(now - hourMs), new Date(now + hourMs));
-	await nodeAndClient.userClient.modifyCertificate(KeetaNet.lib.Block.AdjustMethod.ADD, expired, null);
-	await nodeAndClient.userClient.modifyCertificate(KeetaNet.lib.Block.AdjustMethod.ADD, valid, null);
-
 	/*
-	 * Hand the records to the gate with the expired one first, so the
-	 * test fails if the gate stops at the first invalid certificate
+	 * An expired certificate on each side of the valid one, so an
+	 * expired record comes before the valid one whichever order the
+	 * node returns them in
 	 */
+	const now = Date.now();
+	const certificates = [
+		await buildLeaf(10, new Date(now - (2 * hourMs)), new Date(now - hourMs)),
+		await buildLeaf(11, new Date(now - hourMs), new Date(now + hourMs)),
+		await buildLeaf(12, new Date(now - (2 * hourMs)), new Date(now - hourMs))
+	];
+	for (const certificate of certificates) {
+		await nodeAndClient.userClient.modifyCertificate(KeetaNet.lib.Block.AdjustMethod.ADD, certificate, null);
+	}
+
 	const client = nodeAndClient.userClient.client;
 	const records = await client.getAllCertificates(account);
-	expect(records).toHaveLength(2);
-	const ordered = [...records].sort(function(a, b) {
-		return(a.certificate.notAfter.valueOf() - b.certificate.notAfter.valueOf());
-	});
-	expect(ordered[0]?.certificate.checkValid()).toBe(false);
-	expect(ordered[1]?.certificate.checkValid()).toBe(true);
+	expect(records).toHaveLength(3);
+	expect(records[0]?.certificate.checkValid()).toBe(false);
 
-	const getAllCertificates = vi.spyOn(client, 'getAllCertificates').mockResolvedValueOnce(ordered);
-	try {
-		expect(await verifyAccountCertificateChain({ account, client, trustedIssuers: [root] })).toBe('trusted');
-		expect(getAllCertificates).toHaveBeenCalledTimes(1);
-	} finally {
-		getAllCertificates.mockRestore();
-	}
+	expect(await verifyAccountCertificateChain({ account, client, trustedIssuers: [root] })).toBe('trusted');
 });
