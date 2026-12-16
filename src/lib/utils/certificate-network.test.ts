@@ -6,6 +6,7 @@ import {
 	verifyAccountCertificateChain
 } from './certificate-network.js';
 import { Certificate } from '../certificates.js';
+import { asleep } from './asleep.js';
 import { buildChain, testSeed } from './tests/certificates.js';
 import { createNodeAndClient } from './tests/node.js';
 
@@ -100,8 +101,7 @@ test('verifyAccountCertificateChain: a certificate stops passing once it expires
 	const args = { account, client: nodeAndClient.userClient.client, trustedIssuers: [root] };
 	expect(await verifyAccountCertificateChain(args)).toBe('trusted');
 
-	const waitMs = leaf.notAfter.valueOf() - Date.now() + 1000;
-	await new Promise(function(resolve) { setTimeout(resolve, waitMs); });
+	await asleep(leaf.notAfter.valueOf() - Date.now() + 1000);
 	expect(await verifyAccountCertificateChain(args)).toBe('untrusted');
 }, 20000);
 
