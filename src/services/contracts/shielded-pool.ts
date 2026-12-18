@@ -21,6 +21,12 @@ export type ShieldedPoolAccount = KeetaNetAccount | string;
 export type ShieldedPoolBytes = Uint8Array | Hex;
 
 export const SHIELDED_POOL_VERSION = 1;
+/**
+ * The proof system's configuration hash (node-rs keetanetwork-shielded's
+ * CONFIG_HASH, in hex): the verifier contract, the provers and the relayers
+ * all compile in the same field, hash, FRI and circuit parameters.
+ */
+export const CONFIG_HASH = '47390e93a002e4e0ca0968e6528ba18a0a62dedb1aa7402dd167542770ea5ee1';
 /** The KoalaBear prime: every field element is a u32 below it */
 export const KOALABEAR_P = 0x7f000001;
 export const ADDRESS_LENGTH = 34;

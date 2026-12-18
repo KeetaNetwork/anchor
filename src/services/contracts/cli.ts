@@ -15,6 +15,7 @@
  * keeta-contract verify <contract> --package <name> (--repository <url> --commit <hash> | --source <dir>) [--manifest-path <Cargo.toml>]
  * keeta-contract serve [--port <port>] [--fee-per-call <amount>] [--fee-per-gas <amount>] [--final-fee-per-call <amount>] [--final-fee-per-gas <amount>]
  * keeta-contract verifier [--port <port>] [--data <dir>] [--allow-local-sources]
+ * keeta-contract relayer --pool <contract>... [--wasm <keetanetwork_shielded_wasm.js>] [--port <port>] [--fee-transfer <units>] [--fee-withdraw <units>] [--gas-limit <gas>] [--expiry-min-ms <ms>] [--expiry-max-ms <ms>]
  * ```
  *
  * An instruction is JSON: `{ "contract": "keeta_...", "accounts": [{ "owner":
@@ -57,12 +58,23 @@
  * charge nothing. A call whose caller published it, and paid its vote
  * fees, pays --final-fee-per-call and --final-fee-per-gas: by default the
  * fee per call alone, since the fee per unit of gas pays for the vote fees.
+ *
+ * `relayer` runs a shielded pool relayer (./shielded-relayer.ts) for the
+ * account `KEETA_SEED` names, until stopped: it submits private transfers
+ * and withdrawals from the pools it is given, on its own account, through
+ * the sequencer (`KEETA_SEQUENCER_URL`, or the resolver's), and is paid
+ * --fee-transfer and --fee-withdraw pool units (0 by default) for each.
+ * It checks proofs with the shielded WASM package's Node.js build: --wasm,
+ * or `KEETA_SHIELDED_WASM_NODE`, names its `keetanetwork_shielded_wasm.js`.
+ * Its account pays the network's fees, so give it KTA. It prints its URL,
+ * account and pools.
  */
 import { spawn } from 'node:child_process';
 import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import * as KeetaNet from '@keetanetwork/keetanet-client';
 import type { Networks } from '@keetanetwork/keetanet-client/config/index.js';
+import type { Logger } from '../../lib/log/index.js';
 import type { ContractInstruction } from './common.js';
 import { feeScheduleOf } from './common.js';
 import type { KeetaContractsAnchorFund } from './client.js';
@@ -103,7 +115,7 @@ interface Parsed {
 	options: Map<string, string[]>;
 }
 
-const FLAGS = new Set(['manifest-path', 'package', 'out-dir', 'admin', 'sequencer', 'creates-tokens','funds', 'gas-limit', 'start-after', 'limit', 'port', 'fee-per-call', 'fee-per-gas', 'final-fee-per-call', 'final-fee-per-gas', 'source', 'repository', 'commit', 'data']);
+const FLAGS = new Set(['manifest-path', 'package', 'out-dir', 'admin', 'sequencer', 'creates-tokens','funds', 'gas-limit', 'start-after', 'limit', 'port', 'fee-per-call', 'fee-per-gas', 'final-fee-per-call', 'final-fee-per-gas', 'source', 'repository', 'commit', 'data', 'pool', 'wasm', 'fee-transfer', 'fee-withdraw', 'expiry-min-ms', 'expiry-max-ms']);
 /** Options that take no value */
 const SWITCHES = new Set(['verifiable', 'allow-local-sources', 'self-publish']);
 
@@ -273,6 +285,94 @@ async function serve(env: { [name: string]: string | undefined; }, port: number 
 	return(await new Promise((resolve) => {
 		const stop = () => {
 			void server[Symbol.asyncDispose]().then(() => resolve(0));
+		};
+		process.once('SIGINT', stop);
+		process.once('SIGTERM', stop);
+	}));
+}
+
+/** The network's gas limit for one call. */
+const MAX_CALL_GAS_LIMIT = 10_000_000n;
+
+/** A logger that writes to `stderr`, leaving stdout to the command's JSON. */
+function stderrLogger(stderr: (text: string) => void): Logger {
+	const write = function(level: string) {
+		return(function(...args: unknown[]): void {
+			const message = typeof args[0] === 'object' && args[0] !== null ? args.slice(1) : args;
+			stderr(`${level} ${message.map(String).join(' ')}`);
+		});
+	};
+
+	return({ log: write('INFO'), debug: function() { /* Not shown */ }, info: write('INFO'), warn: write('WARN'), error: write('ERROR') });
+}
+
+/** Run a shielded pool relayer for the environment's account until the process is stopped. */
+async function relay(parsed: Parsed, env: { [name: string]: string | undefined; }, connect: () => Promise<ContractsConnection>, stdout: (text: string) => void, stderr: (text: string) => void): Promise<number> {
+	const listed = parsed.options.get('pool') ?? [];
+	if (listed.length === 0) {
+		throw(new UsageError('relayer takes --pool <contract>, once for each pool it serves'));
+	}
+	const pools = listed.map(function(pool) {
+		try {
+			return(KeetaNet.lib.Account.fromPublicKeyString(pool).publicKeyString.get());
+		} catch {
+			throw(new UsageError(`--pool ${pool} is not an account address`));
+		}
+	});
+	if (new Set(pools).size !== pools.length) {
+		throw(new UsageError('--pool lists a pool twice'));
+	}
+	const wasmPath = option(parsed, 'wasm') ?? env['KEETA_SHIELDED_WASM_NODE'];
+	if (wasmPath === undefined || wasmPath === '') {
+		throw(new UsageError('relayer takes --wasm <keetanetwork_shielded_wasm.js> (the shielded WASM package\'s Node.js build), or KEETA_SHIELDED_WASM_NODE'));
+	}
+
+	// Loaded only here, as for serve.
+	const { RELAYER_DEFAULTS, RelayerHTTPServer, RelayerSubmitter, ServedPools, loadShieldedWasm } = await import('./shielded-relayer.js');
+	const { U64_MAX } = await import('./shielded-pool.js');
+	const units = function(name: string): bigint {
+		const value = bigintOption(parsed, name) ?? 0n;
+		if (value > U64_MAX) {
+			throw(new UsageError(`--${name} is at most ${U64_MAX} pool units`));
+		}
+		return(value);
+	};
+	const fees = { transfer: units('fee-transfer'), withdraw: units('fee-withdraw') };
+	const gasLimit = bigintOption(parsed, 'gas-limit') ?? RELAYER_DEFAULTS.gasLimit;
+	if (gasLimit === 0n || gasLimit > MAX_CALL_GAS_LIMIT) {
+		throw(new UsageError(`--gas-limit is 1 to ${MAX_CALL_GAS_LIMIT}`));
+	}
+	const min = bigintOption(parsed, 'expiry-min-ms') ?? BigInt(RELAYER_DEFAULTS.expiryWindowMs.min);
+	const max = bigintOption(parsed, 'expiry-max-ms') ?? BigInt(RELAYER_DEFAULTS.expiryWindowMs.max);
+	if (min === 0n || max < min || max > BigInt(Number.MAX_SAFE_INTEGER)) {
+		throw(new UsageError('--expiry-min-ms must be above 0, and --expiry-max-ms at least that'));
+	}
+	const port = bigintOption(parsed, 'port');
+
+	const wasm = loadShieldedWasm(resolve(wasmPath));
+	const { contracts, provider } = await connect();
+	const logger = stderrLogger(stderr);
+	const network = contracts.client.network;
+	const relayer = contracts.account.publicKeyString.get();
+	const served = new ServedPools({ pools, network, reader: contracts, logger });
+	const server = new RelayerHTTPServer({
+		relayer,
+		network,
+		pools: served,
+		policy: { fees, expiryWindowMs: { min: Number(min), max: Number(max) }},
+		gasLimit,
+		wasm,
+		submitter: new RelayerSubmitter(contracts, provider),
+		...(port !== undefined ? { port: Number(port) } : {}),
+		logger
+	});
+	await server.start();
+	const ready = await served.ready();
+	stdout(toJSON({ url: server.url, relayer, sequencer: provider.sequencer, pools, ready: ready.map((entry) => entry.pool), wasm: wasm.version() }));
+
+	return(await new Promise((resolve) => {
+		const stop = () => {
+			void server.stop().then(() => resolve(0));
 		};
 		process.once('SIGINT', stop);
 		process.once('SIGTERM', stop);
@@ -491,6 +591,9 @@ export async function runContractsCli(argv: string[], deps: ContractsCliDeps = {
 				const fee = perCall === 0n && perGas === 0n && final.perCall === 0n && final.perGas === 0n ? undefined : { perCall, perGas, final };
 				return(await serve(env, port === undefined ? undefined : Number(port), fee, stdout));
 			}
+			case 'relayer': {
+				return(await relay(parsed, env, connect, stdout, stderr));
+			}
 			case 'info': {
 				const contract = positional(parsed, 0, 'the contract');
 				stdout(toJSON(await (await reader()).getContract(contract)));
@@ -501,7 +604,7 @@ export async function runContractsCli(argv: string[], deps: ContractsCliDeps = {
 		}
 	} catch (error) {
 		if (error instanceof UsageError) {
-			stderr(`keeta-contract: ${error.message}\nCommands: build, interface, deploy, call, account, accounts, info, verify, serve, verifier`);
+			stderr(`keeta-contract: ${error.message}\nCommands: build, interface, deploy, call, account, accounts, info, verify, serve, verifier, relayer`);
 			return(2);
 		}
 		stderr(`keeta-contract: ${error instanceof Error ? error.message : String(error)}`);
