@@ -29,6 +29,7 @@
 	"main": "client/index.js",
 	"scripts": {
 		"eslint": "eslint",
+		"jscpd": "jscpd",
 		"tsc": "tsc",
 		"vitest": "vitest",
 		"cspell": "cspell",
@@ -58,6 +59,7 @@
 		"@typia/unplugin": "12.1.1",
 		"@vitest/coverage-v8": "5.0.3",
 		"cspell-cli": "9.4.0",
+		"jscpd": "5.4.3",
 		"json-schema-to-typescript": "15.0.4",
 		"pg": "8.16.3",
 		"redis": "4.7.1",

@@ -122,6 +122,8 @@ test: node_modules $(GENERATED_FILES)
 do-lint: node_modules $(GENERATED_FILES)
 	unset $(shell locale | cut -f 1 -d =) && LC_ALL=C git grep '[^[:print:][:space:]]' && echo "Error: Found non-ASCII characters in the source code." && exit 1 || :
 	npm run eslint -- --config .eslint.config.mjs ${KEETA_ANCHOR_LINT_ARGS}
+	@# Fails when more than 3% of the lines in "src" are duplicated (see ".jscpd.json")
+	npm run jscpd -- --config .jscpd.json
 	npm run cspell -- --config .cspell.config.mjs --no-progress 'src/**/*.ts'
 
 # Files created during the "build" or "prepare" processes
