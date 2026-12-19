@@ -75,7 +75,8 @@ jobs:
     # the pull request. It runs apart from "build" so that the token that can
     # write to pull requests is never given to the repository's own code.
     name: Coverage Report
-    if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+    # A fork's token cannot comment, so pull requests from forks are skipped
+    if: ${{ !cancelled() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
     needs: build
     runs-on: ubuntu-latest
     permissions:
