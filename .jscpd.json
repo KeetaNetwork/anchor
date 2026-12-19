@@ -1,0 +1,19 @@
+{
+	"path": [
+		"src"
+	],
+	"format": [
+		"typescript",
+		"javascript"
+	],
+	"ignore": [
+		"**/*.test.ts"
+	],
+	"minTokens": 100,
+	"minLines": 10,
+	"threshold": 3,
+	"reporters": [
+		"console",
+		"threshold"
+	]
+}
