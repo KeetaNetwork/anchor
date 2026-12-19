@@ -17,9 +17,6 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7
-        with:
-          # We need to fetch the parent branch information for SonarCloud
-          fetch-depth: 0
 
       - name: Read Node Version
         run: echo "NODE_VERSION=$(jq -crM .engines.node < package.json)" >> $GITHUB_OUTPUT
@@ -53,20 +50,63 @@ jobs:
           # Needed to fetch packages from GitHub Package Registry
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      # Run SonarCloud after completing tests and generating code coverage report
-      - name: SonarCloud Scan
-        # Fork PRs do not receive repository secrets (SONAR_TOKEN), so skip the scan for them
-        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-        uses: SonarSource/sonarqube-scan-action@v8.2.1
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}  # Needed to get PR information, if any
-          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+      # Keep the coverage summary for the "Coverage Report" job, also when
+      # the coverage thresholds were missed
+      - if: ${{ !cancelled() && github.event_name == 'pull_request' && hashFiles('.coverage/coverage-summary.json') != '' }}
+        name: Save Coverage
+        uses: actions/upload-artifact@v4
         with:
-          args: >
-            -Dproject.settings=./.sonar-project.properties
+          name: coverage
+          path: |
+            .coverage/coverage-summary.json
+            .coverage/coverage-final.json
+          retention-days: 7
+          # ".coverage" is a hidden directory, which upload-artifact skips by default
+          include-hidden-files: true
 
       - name: Stop Services
         run: |
           ./utils/enable-postgres-backend off
           ./utils/enable-redis-backend off
           ./utils/enable-firestore-backend off
+
+  coverage-report:
+    # Comments the coverage totals and the coverage of the changed files on
+    # the pull request. It runs apart from "build" so that the token that can
+    # write to pull requests is never given to the repository's own code.
+    name: Coverage Report
+    if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+
+    steps:
+      # Only the Vitest config, which the action reads as text for the
+      # thresholds; no code from the repository runs in this job
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: .vitest.config.js
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Download Coverage
+        id: download
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: coverage
+          path: .coverage
+
+      - if: steps.download.outcome == 'success'
+        name: Report Coverage
+        uses: davelosert/vitest-coverage-report-action@2500dafcee7dd64f85ab689c0b83798a8359770e # v2.9.3
+        with:
+          json-summary-path: .coverage/coverage-summary.json
+          json-final-path: .coverage/coverage-final.json
+          vite-config-path: .vitest.config.js
+          # A cross below the coverage thresholds in ".vitest.config.js" and a
+          # check at or above them, told apart by shape rather than color
+          # (the action shows every total as a blue dot otherwise)
+          threshold-icons: "{0: '\u274C', 80: '\u2705'}"

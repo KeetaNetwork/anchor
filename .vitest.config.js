@@ -12,8 +12,21 @@ export default defineConfig({
 	test: {
 		fsModuleCache: !isCI(),
 		coverage: {
-			reporter: ['lcov'],
+			/*
+			 * "json-summary" and "json" feed the coverage comment on pull
+			 * requests (see ".github/workflows/nodejs.yml")
+			 */
+			reporter: ['lcov', 'json-summary', 'json'],
 			reportsDirectory: '.coverage',
+			/*
+			 * Only enforced in CI, which runs the whole suite: running a
+			 * subset of the tests locally would always fall below them
+			 */
+			thresholds: isCI() ? {
+				lines: 80,
+				statements: 80,
+				functions: 80
+			} : undefined,
 			include: [
 				'src/**/*.ts',
 				'src/**/*.js'
@@ -29,7 +42,13 @@ export default defineConfig({
 				 * Exclude test files from coverage since they are not
 				 * part of the source code
 				 */
-				'src/**/*.test.ts'
+				'src/**/*.test.ts',
+				/*
+				 * Generated code (typia validators, ISO 20022 tables, address
+				 * data) and the script that generates the KYC schema
+				 */
+				'src/**/*.generated.ts',
+				'src/services/kyc/utils/generate-kyc-schema.ts'
 			],
 			enabled: true
 		}
