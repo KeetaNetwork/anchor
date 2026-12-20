@@ -92,15 +92,10 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Read Node Version
-        run: echo "NODE_VERSION=$(jq -crM .engines.node < package.json)" >> $GITHUB_OUTPUT
-        shell: bash
-        id: node_version
-
-      - name: Use Node.js ${{ steps.node_version.outputs.NODE_VERSION }}
+      - name: Use Node.js
         uses: actions/setup-node@v7
         with:
-          node-version: '${{ steps.node_version.outputs.NODE_VERSION }}'
+          node-version-file: '.nvmrc'
           cache: 'npm'
           registry-url: 'https://npm.pkg.github.com'
           scope: '@keetanetwork'
@@ -138,15 +133,10 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v7
 
-      - name: Read Node Version
-        run: echo "NODE_VERSION=$(jq -crM .engines.node < package.json)" >> $GITHUB_OUTPUT
-        shell: bash
-        id: node_version
-
-      - name: Use Node.js ${{ steps.node_version.outputs.NODE_VERSION }}
+      - name: Use Node.js
         uses: actions/setup-node@v7
         with:
-          node-version: '${{ steps.node_version.outputs.NODE_VERSION }}'
+          node-version-file: '.nvmrc'
           registry-url: 'https://npm.pkg.github.com'
           scope: '@keetanetwork'
 
