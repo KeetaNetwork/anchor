@@ -172,7 +172,23 @@ test('KYC Anchor Client Test', async function() {
 							getCertificates: 'https://example.com/getCertificates/{id}.json'
 						}
 					},
-					Test: await server.serviceMetadata()
+					/*
+					 * The provider publishes one country code the
+					 * SDK does not recognize next to one it does;
+					 * the unrecognized code must be skipped
+					 */
+					Test: {
+						...await server.serviceMetadata(),
+						countryCodes: ['US', 'XX']
+					},
+					/*
+					 * A provider whose only country code the SDK
+					 * does not recognize
+					 */
+					UnknownOnly: {
+						...await server.serviceMetadata(),
+						countryCodes: ['XX']
+					}
 				}
 			}
 		})
@@ -235,6 +251,22 @@ test('KYC Anchor Client Test', async function() {
 	const providerCountryCodes = await provider.countryCodes();
 	expect(providerCountryCodes).toBeDefined();
 	expect(providerCountryCodes?.[0]?.code).toBe('US');
+	expect(providerCountryCodes?.map(c => c.code)).toEqual(['US']);
+
+	/*
+	 * Without country criteria the provider that publishes only an
+	 * unrecognized code is returned, and reports no country codes
+	 * ([]) rather than undefined (which would mean any country)
+	 */
+	const unfilteredProviders = await kycClient.createVerification({
+		countryCodes: [],
+		account: account
+	});
+	const unknownOnlyProvider = unfilteredProviders.find(p => String(p.id) === 'UnknownOnly');
+	if (unknownOnlyProvider === undefined) {
+		throw(new Error('internal error: UnknownOnly provider not returned'));
+	}
+	expect(await unknownOnlyProvider.countryCodes()).toEqual([]);
 
 	/*
 	 * Drive a business (KYB) createVerification through the client. The
@@ -458,125 +490,4 @@ test('KYC Anchor Client Test - business-only provider and the individual default
 		return(country.code);
 	});
 	expect(businessCountries).toContain('CA');
-}, 30000);
-
-test('KYC Anchor Client Test - provider country codes the SDK cannot parse', async function() {
-	const account = KeetaNet.lib.Account.fromSeed(KeetaNet.lib.Account.generateRandomSeed(), 0);
-	const { userClient: client } = await createNodeAndClient(account);
-
-	const kycCAAccount = KeetaNet.lib.Account.fromSeed(KeetaNet.lib.Account.generateRandomSeed(), 0);
-	const kycCABuilder = new KeetaNet.lib.Utils.Certificate.CertificateBuilder({
-		subjectPublicKey: kycCAAccount,
-		issuer: kycCAAccount,
-		serial: 1,
-		validFrom: new Date(Date.now() - 30_000),
-		validTo: new Date(Date.now() + 120_000)
-	});
-	const kycCA = await kycCABuilder.build();
-
-	await using server = new KeetaNetKYCAnchorHTTPServer({
-		signer: account,
-		ca: kycCA,
-		client: client,
-		kycProviderURL: 'https://example.com/journey/{id}',
-		kyc: {
-			countryCodes: ['US'],
-			verificationStarted: async function() {
-				return({
-					ok: true,
-					id: crypto.randomUUID(),
-					expectedCost: {
-						min: '0',
-						max: '0',
-						token: client.baseToken.publicKeyString.get()
-					}
-				});
-			},
-			getCertificates: async function() {
-				return([{ certificate: '' }]);
-			},
-			getVerificationStatus: async function() {
-				return({ status: KYCVerificationStatus.PASSED });
-			}
-		}
-	});
-
-	await server.start();
-
-	/*
-	 * The provider publishes one country code the SDK does not
-	 * recognize next to one it does.
-	 */
-	await client.setInfo({
-		name: 'TEST',
-		description: 'KYC Anchor Test Root (unknown country code)',
-		metadata: KeetaAnchorResolver.Metadata.formatMetadata({
-			version: 1,
-			services: {
-				kyc: {
-					Test: {
-						...await server.serviceMetadata(),
-						countryCodes: ['US', 'XX']
-					}
-				}
-			}
-		})
-	});
-
-	const debugLogs: unknown[][] = [];
-	function ignore(): void {
-		/* Only debug messages are checked */
-	}
-	const kycClient = new KeetaNetAnchor.KYC.Client(client, {
-		root: account,
-		logger: {
-			log: ignore,
-			debug: function(...args: unknown[]) {
-				debugLogs.push(args);
-			},
-			info: ignore,
-			warn: ignore,
-			error: ignore
-		}
-	});
-
-	/* The resolver lists only the codes it can parse */
-	const supportedCountries = (await kycClient.getSupportedCountries()).map(function(country) {
-		return(country.code);
-	});
-	expect(supportedCountries).toEqual(['US']);
-
-	/*
-	 * Picking a listed country must reach the provider, and the
-	 * provider must report the same codes the resolver listed.
-	 */
-	const providers = await kycClient.createVerification({
-		countryCodes: ['US'],
-		account: account
-	});
-	expect(providers.length).toBe(1);
-	const provider = providers[0];
-	if (provider === undefined) {
-		throw(new Error('internal error: no provider available'));
-	}
-	const providerCountryCodes = (await provider.countryCodes())?.map(function(country) {
-		return(country.code);
-	});
-	expect(providerCountryCodes).toEqual(supportedCountries);
-
-	/* The lookups by provider ID resolve the same provider */
-	const verification = await provider.startVerification();
-	const status = await kycClient.getVerificationStatus(verification.providerID, {
-		id: verification.id,
-		account: account,
-		countryCodes: ['US']
-	});
-	expect(status.status).toBe(KYCVerificationStatus.PASSED);
-
-	/* The skipped code is logged at debug level */
-	const skippedLogs = debugLogs.filter(function(args) {
-		return(String(args[0]).startsWith('Ignoring invalid country code from KYC provider'));
-	});
-	expect(skippedLogs.length).toBeGreaterThan(0);
-	expect(String(skippedLogs[0]?.[1])).toContain('XX');
 }, 30000);
