@@ -172,7 +172,23 @@ test('KYC Anchor Client Test', async function() {
 							getCertificates: 'https://example.com/getCertificates/{id}.json'
 						}
 					},
-					Test: await server.serviceMetadata()
+					/*
+					 * The provider publishes one country code the
+					 * SDK does not recognize next to one it does;
+					 * the unrecognized code must be skipped
+					 */
+					Test: {
+						...await server.serviceMetadata(),
+						countryCodes: ['US', 'XX']
+					},
+					/*
+					 * A provider whose only country code the SDK
+					 * does not recognize
+					 */
+					UnknownOnly: {
+						...await server.serviceMetadata(),
+						countryCodes: ['XX']
+					}
 				}
 			}
 		})
@@ -235,6 +251,22 @@ test('KYC Anchor Client Test', async function() {
 	const providerCountryCodes = await provider.countryCodes();
 	expect(providerCountryCodes).toBeDefined();
 	expect(providerCountryCodes?.[0]?.code).toBe('US');
+	expect(providerCountryCodes?.map(c => c.code)).toEqual(['US']);
+
+	/*
+	 * Without country criteria the provider that publishes only an
+	 * unrecognized code is returned, and reports no country codes
+	 * ([]) rather than undefined (which would mean any country)
+	 */
+	const unfilteredProviders = await kycClient.createVerification({
+		countryCodes: [],
+		account: account
+	});
+	const unknownOnlyProvider = unfilteredProviders.find(p => String(p.id) === 'UnknownOnly');
+	if (unknownOnlyProvider === undefined) {
+		throw(new Error('internal error: UnknownOnly provider not returned'));
+	}
+	expect(await unknownOnlyProvider.countryCodes()).toEqual([]);
 
 	/*
 	 * Drive a business (KYB) createVerification through the client. The
