@@ -1578,7 +1578,11 @@ export type KeetaAssetMovementAnchorUserAction = ({
 	intermediates?: Certificate[];
 } | {
 	type: 'grant-permission';
-	permissionToGrant: Omit<ACLPermissionRequirement, 'method' | 'entity'> & { entity?: GenericAccount };
+	/*
+	 * stapleRowChanges is ledger-internal state for checking a staple, not
+	 * part of a permission the user is asked to grant
+	 */
+	permissionToGrant: Omit<ACLPermissionRequirement, 'method' | 'entity' | 'stapleRowChanges'> & { entity?: GenericAccount };
 }) & {
 	details?: ClientRenderableContent;
 }
