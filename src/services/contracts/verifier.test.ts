@@ -268,6 +268,8 @@ test('verifies .scram / scram.toml source with pinned Scram compiler, strict --l
 	const codeHash = createHash('sha256').update(program).digest('hex');
 	const calls: string[][] = [];
 	let emitLock = true;
+	let emitSourceManifest = true;
+	let tamperManifestSha = false;
 	const scramRunner: CommandRunner = async (command, args) => {
 		calls.push([command, ...args]);
 		if (command === 'git') {
@@ -291,7 +293,8 @@ test('verifies .scram / scram.toml source with pinned Scram compiler, strict --l
 			return({ code: 0, stdout: '', stderr: '' });
 		}
 		const script = args.find((arg) => arg.startsWith('KEETA_STEP='))?.slice('KEETA_STEP='.length) ?? '';
-		const outMount = args[args.indexOf('-v', args.indexOf('-v') + 1) + 1]?.replace(/:\/out$/u, '') ?? '';
+		const srcMount = args.find((arg) => arg.endsWith(':/src:ro'))?.slice(0, -':/src:ro'.length) ?? '';
+		const outMount = args.find((arg) => arg.endsWith(':/out'))?.slice(0, -':/out'.length) ?? '';
 		if (script.includes('scram build')) {
 			await mkdir(join(outMount, 'src'), { recursive: true });
 			await writeFile(join(outMount, 'Cargo.toml'), '[package]\nname = "escrow_scram"\nversion = "0.1.0"\n');
@@ -299,6 +302,25 @@ test('verifies .scram / scram.toml source with pinned Scram compiler, strict --l
 				await writeFile(join(outMount, 'Cargo.lock'), 'version = 4\n[[package]]\nname = "escrow_scram"\nversion = "0.1.0"\n');
 			}
 			await writeFile(join(outMount, 'src', 'lib.rs'), 'pub fn contract_interface() {}\n');
+			if (emitSourceManifest) {
+				const candidateFiles = ['contracts/escrow/scram.toml', 'contracts/escrow/src/escrow.scram', 'shared/lib.scram', 'scram.toml', 'escrow.scram'];
+				const manifestFiles: Array<{ path: string; sha256: string; }> = [];
+				let entryRel = '';
+				for (const rel of candidateFiles) {
+					const content = await import('node:fs/promises').then((fs) => fs.readFile(join(srcMount, rel), 'utf-8').catch(() => null));
+					if (content !== null) {
+						if (rel.endsWith('.scram') && entryRel === '') {
+							entryRel = rel;
+						}
+						const sha = tamperManifestSha ? '0'.repeat(64) : createHash('sha256').update(content).digest('hex');
+						manifestFiles.push({ path: rel, sha256: sha });
+					}
+				}
+				await writeFile(
+					join(outMount, 'source-manifest.json'),
+					JSON.stringify({ version: 1, entry: entryRel, files: manifestFiles })
+				);
+			}
 			return({ code: 0, stdout: '', stderr: '' });
 		}
 		if (script.includes('cargo fetch')) {
@@ -349,6 +371,7 @@ test('verifies .scram / scram.toml source with pinned Scram compiler, strict --l
 		manifestPath: 'contracts/escrow/scram.toml',
 		builder: {
 			scram: SCRAM_VERSION,
+			scramSha256: TEST_SCRAM_PIN.sha256,
 			platform: 'linux/amd64'
 		},
 		interface: INTERFACE,
@@ -365,7 +388,7 @@ test('verifies .scram / scram.toml source with pinned Scram compiler, strict --l
 	const sbfIdx = stepScripts.findIndex((s) => s.includes('cargo-build-sbf --arch v3'));
 	expect(scramIdx).toBeGreaterThanOrEqual(0);
 	expect(sbfIdx).toBeGreaterThan(scramIdx);
-	expect(stepScripts[scramIdx]).toContain("'contracts/escrow/src/escrow.scram' --target keeta-sbpf --package-name 'escrow_scram'");
+	expect(stepScripts[scramIdx]).toContain("'contracts/escrow/src/escrow.scram' --target keeta-sbpf --package-name 'escrow_scram' --emit-source-manifest /out/source-manifest.json --source-root");
 	expect(stepScripts[scramIdx]).not.toContain('scram.toml');
 	expect(dockerRuns[scramIdx]?.join(' ')).toContain('--network none');
 
@@ -397,4 +420,22 @@ test('verifies .scram / scram.toml source with pinned Scram compiler, strict --l
 	// Fail closed if `scram build` omits Cargo.lock.
 	emitLock = false;
 	await expect(verifiableBuild({ dir: localScramDir, package: 'escrow_scram', manifestPath: 'scram.toml' }, scramRunner, { scramPin: TEST_SCRAM_PIN })).rejects.toThrow(/Cargo\.lock/u);
+	emitLock = true;
+
+	// Fail closed if `scram build` omits source-manifest.json or SHA-256 mismatches (SCRAM-C-011).
+	emitSourceManifest = false;
+	await expect(verifiableBuild({ dir: localScramDir, package: 'escrow_scram', manifestPath: 'scram.toml' }, scramRunner, { scramPin: TEST_SCRAM_PIN })).rejects.toThrow(/source-manifest\.json/u);
+	emitSourceManifest = true;
+
+	tamperManifestSha = true;
+	await expect(verifiableBuild({ dir: localScramDir, package: 'escrow_scram', manifestPath: 'scram.toml' }, scramRunner, { scramPin: TEST_SCRAM_PIN })).rejects.toThrow(/SHA-256 mismatch/u);
+	tamperManifestSha = false;
+
+	// Fail closed when scram.toml attempts to escape package root with `entry = "../decoy.scram"`.
+	const decoyRepoDir = await mkdtemp(join(tmpdir(), 'keeta-decoy-scram-test-'));
+	cleanup.push(async () => await rm(decoyRepoDir, { recursive: true, force: true }));
+	await mkdir(join(decoyRepoDir, 'pkg'), { recursive: true });
+	await writeFile(join(decoyRepoDir, 'decoy.scram'), 'pub fn escrow_id() -> Bytes state_id "escrow" { b"decoy" }\n');
+	await writeFile(join(decoyRepoDir, 'pkg', 'scram.toml'), '[package]\nname = "escrow_scram"\nentry = "../decoy.scram"\n');
+	await expect(verifiableBuild({ dir: decoyRepoDir, package: 'escrow_scram', manifestPath: 'pkg/scram.toml' }, scramRunner, { scramPin: TEST_SCRAM_PIN })).rejects.toThrow(/inside the package/u);
 });

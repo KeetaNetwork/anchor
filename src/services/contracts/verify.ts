@@ -44,6 +44,7 @@ export interface BuilderInfo {
 	agave: string;
 	platformTools: string;
 	scram: string;
+	scramSha256: string;
 	platform: string;
 }
 
@@ -66,6 +67,7 @@ export function builderInfo(scramPin?: Partial<ScramToolchainPin>): BuilderInfo 
 		agave: AGAVE_VERSION,
 		platformTools: PLATFORM_TOOLS_VERSION,
 		scram: resolved.version ?? SCRAM_VERSION,
+		scramSha256: (resolved.sha256 ?? '').trim().toLowerCase(),
 		platform: BUILD_PLATFORM
 	});
 }
@@ -795,29 +797,138 @@ export function parseScramManifest(toml: string): { entry?: string; name?: strin
 	});
 }
 
-async function resolveScramBuildTarget(source: ContractSource, scramEntry: string): Promise<{ entry: string; packageName: string; }> {
-	if (scramEntry.endsWith('.scram')) {
-		return({ entry: scramEntry, packageName: source.package });
-	}
+async function resolveScramBuildTarget(source: ContractSource, scramEntry: string): Promise<{ entry: string; packageName: string; pkgRootRel: string; }> {
 	const root = await realpath(resolve(source.dir));
+	if (scramEntry.endsWith('.scram')) {
+		if (scramEntry.startsWith('/') || scramEntry.split(/[\\/]/u).includes('..')) {
+			throw(new Error('The Scram entry path must be inside the source'));
+		}
+		const realEntry = await realpath(resolve(root, scramEntry)).catch(() => null);
+		if (realEntry === null || !isInside(root, realEntry)) {
+			throw(new Error('The Scram entry path must be inside the source'));
+		}
+		const entryRel = relative(root, realEntry).split(sep).join('/');
+		return({ entry: entryRel, packageName: source.package, pkgRootRel: relative(root, dirname(realEntry)).split(sep).join('/') });
+	}
 	const manifestFull = join(root, scramEntry);
 	const realManifest = await realpath(manifestFull).catch(() => null);
 	if (realManifest === null || !isInside(root, realManifest)) {
 		throw(new Error('scram.toml must be inside the source'));
 	}
+	const pkgRoot = dirname(realManifest);
+	const pkgRootRel = relative(root, pkgRoot).split(sep).join('/');
 	const parsed = parseScramManifest(await readFile(realManifest, 'utf-8'));
 	const packageName = parsed.name !== undefined && PACKAGE_NAME.test(parsed.name) ? parsed.name : source.package;
 	if (parsed.entry === undefined) {
-		return({ entry: scramEntry, packageName });
+		return({ entry: relative(root, realManifest).split(sep).join('/'), packageName, pkgRootRel });
 	}
 	if (parsed.entry.startsWith('/') || parsed.entry.split(/[\\/]/u).includes('..')) {
 		throw(new Error('The Scram entry path must be inside the package'));
 	}
-	const entryRel = relative(root, resolve(dirname(realManifest), parsed.entry)).split(sep).join('/');
-	if (entryRel.startsWith('..') || isAbsolute(entryRel)) {
-		throw(new Error('The Scram entry path must be inside the source'));
+	const realEntry = await realpath(resolve(pkgRoot, parsed.entry)).catch(() => null);
+	if (realEntry === null || !isInside(pkgRoot, realEntry) || !isInside(root, realEntry)) {
+		throw(new Error('The Scram entry path must resolve inside the package'));
 	}
-	return({ entry: entryRel, packageName });
+	const entryRel = relative(root, realEntry).split(sep).join('/');
+	return({ entry: entryRel, packageName, pkgRootRel });
+}
+
+function normalizeScramManifestPath(rawPath: string): string {
+	const trimmed = rawPath.replace(/\\/gu, '/').trim();
+	const prefix = `${BUILD_SOURCE_DIR}/`;
+	const rel = trimmed.startsWith(prefix) ? trimmed.slice(prefix.length) : trimmed;
+	if (rel === '' || rel.startsWith('/') || rel.split('/').includes('..')) {
+		throw(new Error(`Invalid path in Scram source-manifest.json: ${rawPath}`));
+	}
+	return(rel);
+}
+
+async function readScramSourceManifest(
+	crateDir: string,
+	source: ContractSource,
+	scramEntry: string,
+	target: { entry: string; pkgRootRel: string; }
+): Promise<SourceFile[]> {
+	const manifestJsonPath = join(crateDir, 'source-manifest.json');
+	const rawManifest = await readFile(manifestJsonPath, 'utf-8').catch(() => {
+		throw(new Error('Scram Stage 2 build did not produce required /out/source-manifest.json'));
+	});
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(rawManifest);
+	} catch {
+		throw(new Error('Invalid Scram source-manifest.json'));
+	}
+	if (typeof parsed !== 'object' || parsed === null) {
+		throw(new Error('Invalid Scram source-manifest.json: root must be an object'));
+	}
+	const entryRaw = Reflect.get(parsed, 'entry');
+	const filesRaw = Reflect.get(parsed, 'files');
+	if (typeof entryRaw !== 'string' || !Array.isArray(filesRaw) || filesRaw.length === 0) {
+		throw(new Error('Invalid Scram source-manifest.json: missing entry or files'));
+	}
+	const root = await realpath(resolve(source.dir));
+	const pkgRoot = target.pkgRootRel === '' ? root : resolve(root, target.pkgRootRel);
+	const normalizedEntry = normalizeScramManifestPath(entryRaw);
+	const realManifestEntry = await realpath(resolve(root, normalizedEntry)).catch(() => null);
+	if (realManifestEntry === null || !isInside(pkgRoot, realManifestEntry) || !isInside(root, realManifestEntry)) {
+		throw(new Error(`Scram source-manifest.json entry '${entryRaw}' escapes package root`));
+	}
+	if (relative(root, realManifestEntry).split(sep).join('/') !== target.entry && !scramEntry.endsWith('scram.toml')) {
+		throw(new Error(`Scram source-manifest.json entry '${normalizedEntry}' does not match '${target.entry}'`));
+	}
+
+	const reader = new SourceReader(root);
+	const byPath = new Map<string, SourceFile>();
+	const addVerifiedFile = async (relPath: string, expectedSha256?: string) => {
+		const realTarget = await realpath(resolve(root, relPath)).catch(() => null);
+		if (realTarget === null || !isInside(root, realTarget)) {
+			throw(new Error(`Scram source-manifest.json file '${relPath}' escapes source root`));
+		}
+		const file = await reader.file(root, realTarget);
+		if (file === null) {
+			throw(new Error(`Scram source-manifest.json file '${relPath}' is unreadable or exceeds size limits`));
+		}
+		if (expectedSha256 !== undefined) {
+			const actualSha = createHash('sha256').update(file.content).digest('hex');
+			if (actualSha !== expectedSha256.toLowerCase()) {
+				throw(new Error(`Scram source-manifest.json SHA-256 mismatch for '${relPath}'`));
+			}
+		}
+		if (!byPath.has(file.path)) {
+			byPath.set(file.path, file);
+		}
+	};
+
+	for (const item of filesRaw) {
+		if (typeof item === 'string') {
+			await addVerifiedFile(normalizeScramManifestPath(item));
+		} else if (typeof item === 'object' && item !== null) {
+			const itemPath = Reflect.get(item, 'path');
+			const itemSha = Reflect.get(item, 'sha256');
+			if (typeof itemPath !== 'string') {
+				throw(new Error('Invalid Scram source-manifest.json file entry'));
+			}
+			if (itemSha !== undefined && (typeof itemSha !== 'string' || !/^[0-9a-fA-F]{64}$/u.test(itemSha))) {
+				throw(new Error(`Invalid Scram source-manifest.json sha256 for '${itemPath}'`));
+			}
+			await addVerifiedFile(normalizeScramManifestPath(itemPath), itemSha);
+		} else {
+			throw(new Error('Invalid Scram source-manifest.json file entry'));
+		}
+	}
+
+	if (!byPath.has(target.entry) && target.entry.endsWith('.scram')) {
+		throw(new Error(`Scram source-manifest.json omitted compiled entrypoint '${target.entry}'`));
+	}
+	if (scramEntry.endsWith('scram.toml') && !byPath.has(scramEntry)) {
+		await addVerifiedFile(scramEntry);
+	}
+	const lockRel = target.pkgRootRel === '' ? 'scram.lock' : `${target.pkgRootRel}/scram.lock`;
+	if ((await lstat(join(root, lockRel)).catch(() => null))?.isFile() === true && !byPath.has(lockRel)) {
+		await addVerifiedFile(lockRel);
+	}
+	return([...byPath.values()].sort((a, b) => a.path.localeCompare(b.path)));
 }
 
 /** Detect whether `source` is a `.scram` / `scram.toml` contract and return its entry path relative to `source.dir`. */
@@ -842,17 +953,25 @@ export async function detectScramEntry(source: ContractSource): Promise<string |
 }
 
 /** Compile a `.scram` / `scram.toml` source into a deterministic sBPF Rust crate offline inside the build image. */
-async function compileScramToCrate(source: ContractSource, scramEntry: string, run: CommandRunner, options?: { scramPin?: Partial<ScramToolchainPin> | undefined; }): Promise<{ dir: string; source: ContractSource; }> {
+async function compileScramToCrate(source: ContractSource, scramEntry: string, run: CommandRunner, options?: { scramPin?: Partial<ScramToolchainPin> | undefined; }): Promise<{ dir: string; source: ContractSource; sourceFiles: SourceFile[]; }> {
 	validateScramPin(resolveScramPin(options?.scramPin));
 	const target = await resolveScramBuildTarget(source, scramEntry);
 	const crateDir = await mkdtemp(join(tmpdir(), 'keeta-scram-crate-'));
 	try {
-		await inImage(run, source, crateDir, `scram build ${shellQuote(target.entry)} --target keeta-sbpf --package-name ${shellQuote(target.packageName)} -o /out`, `Compiling Scram contract ${target.packageName}`, { network: false, scramPin: options?.scramPin, requireScramCompiler: true });
+		await inImage(
+			run,
+			source,
+			crateDir,
+			`scram build ${shellQuote(target.entry)} --target keeta-sbpf --package-name ${shellQuote(target.packageName)} --emit-source-manifest /out/source-manifest.json --source-root ${shellQuote(BUILD_SOURCE_DIR)} -o /out`,
+			`Compiling Scram contract ${target.packageName}`,
+			{ network: false, scramPin: options?.scramPin, requireScramCompiler: true }
+		);
 		const crateSource: ContractSource = { dir: crateDir, manifestPath: 'Cargo.toml', package: target.packageName };
 		if (!(await hasCargoLock(crateSource))) {
 			throw(new Error(`Scram Stage 2 build for ${target.packageName} did not produce required Cargo.lock`));
 		}
-		return({ dir: crateDir, source: crateSource });
+		const sourceFiles = await readScramSourceManifest(crateDir, source, scramEntry, target);
+		return({ dir: crateDir, source: crateSource, sourceFiles });
 	} catch (error) {
 		await rm(crateDir, { recursive: true, force: true });
 		throw(error);
@@ -1127,86 +1246,6 @@ export async function checkout(repository: string, commit: string, run: CommandR
 	return(dir);
 }
 
-/**
- * Collect `.scram` and `scram.toml` source files from a Scram contract directory,
- * including root manifests and any relative `.scram` / `[dependencies]` imports.
- */
-async function scramSourceFiles(source: ContractSource, scramEntry: string): Promise<{ files: SourceFile[]; libraries: ContractLibrary[]; }> {
-	const root = await realpath(resolve(source.dir));
-	const reader = new SourceReader(root);
-	const byPath = new Map<string, SourceFile>();
-	const addFile = (file: SourceFile | null) => {
-		if (file !== null && !byPath.has(file.path)) {
-			byPath.set(file.path, file);
-		}
-	};
-	for (const rootManifest of ['scram.toml', 'scram.lock']) {
-		addFile(await reader.file(root, join(root, rootManifest)));
-	}
-	const entryDir = resolve(root, scramEntry, '..');
-	if (isInside(root, entryDir)) {
-		for (const file of await reader.package(root, entryDir)) {
-			addFile(file);
-		}
-	}
-	// Follow relative `import "..."` paths and `scram.toml` path dependencies inside the repository.
-	const scanned = new Set<string>();
-	const queue = [...byPath.values()];
-	for (let current = queue.shift(); current !== undefined; current = queue.shift()) {
-		if (scanned.has(current.path)) {
-			continue;
-		}
-		scanned.add(current.path);
-		const baseDir = dirname(join(root, current.path));
-		if (current.path.endsWith('scram.toml')) {
-			const manifest = parseScramManifest(current.content);
-			const targets = [...(manifest.entry !== undefined ? [manifest.entry] : []), ...manifest.dependencies];
-			for (const relTarget of targets) {
-				const resolved = resolve(baseDir, relTarget);
-				const realTarget = await realpath(resolved).catch(() => null);
-				if (realTarget === null || !isInside(root, realTarget)) {
-					continue;
-				}
-				const statInfo = await lstat(realTarget).catch(() => null);
-				if (statInfo?.isDirectory() === true) {
-					for (const file of await reader.package(root, realTarget)) {
-						addFile(file);
-						queue.push(file);
-					}
-				} else if (statInfo?.isFile() === true) {
-					const file = await reader.file(root, realTarget);
-					addFile(file);
-					if (file !== null) {
-						queue.push(file);
-					}
-				}
-			}
-		} else if (current.path.endsWith('.scram')) {
-			const importRegex = /^\s*import\s+"([^"]+\.scram)"/gmu;
-			for (const match of current.content.matchAll(importRegex)) {
-				const relImport = match[1];
-				if (relImport === undefined) {
-					continue;
-				}
-				const realTarget = await realpath(resolve(baseDir, relImport)).catch(() => null);
-				if (realTarget !== null && isInside(root, realTarget)) {
-					const file = await reader.file(root, realTarget);
-					addFile(file);
-					if (file !== null) {
-						queue.push(file);
-					}
-				}
-			}
-		}
-	}
-	const files = [...byPath.values()].sort((a, b) => a.path.localeCompare(b.path));
-	return({ files, libraries: [] });
-}
-
-/**
- * Verify `source` against a contract whose code has `codeHash`: build it,
- * compare, and export its interface and files.
- */
 export async function verifyContract(input: {
 	contract: string;
 	codeHash: string;
@@ -1231,7 +1270,7 @@ export async function verifyContract(input: {
 		} catch {
 			/* A contract need not describe its interface */
 		}
-		const collected = scramEntry === undefined ? await sourceFiles(input.source, packages, workspaceDir) : await scramSourceFiles(input.source, scramEntry);
+		const collected = prepared === undefined ? await sourceFiles(input.source, packages, workspaceDir) : { files: prepared.sourceFiles, libraries: [] };
 		return({
 			format: 'keeta-contract-verification/v1',
 			contract: input.contract,
