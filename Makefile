@@ -8,8 +8,7 @@
 # To get a list of targets run "make help".
 
 # The default target -- makes the "dist" directory
-# and creates a ".nvmrc" file.
-all: dist .nvmrc
+all: dist
 
 # This target provides a list of targets.
 help:
@@ -25,12 +24,6 @@ help:
 	@echo "  distclean     - Removes all build artifacts and dependencies"
 	@echo "  do-deploy     - Deploys the package to the Development (or QA) environment"
 	@echo "  do-npm-pack   - Creates a distributable package for this project"
-
-# Create a ".nvmrc" file if it does not exist
-.nvmrc: package.json Makefile
-	rm -f .nvmrc .nvmrc.new
-	jq -rM '"v" + .engines.node' < package.json > .nvmrc.new
-	mv .nvmrc.new .nvmrc
 
 # This target creates the "node_modules" directory.
 node_modules/.done: package.json package-lock.json Makefile
@@ -145,6 +138,5 @@ clean:
 # These files should also be added to the ".gitignore" file.
 distclean: clean
 	rm -rf node_modules
-	rm -f .nvmrc
 
 .PHONY: all help test clean distclean do-npm-pack do-deploy do-lint
