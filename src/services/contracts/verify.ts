@@ -17,7 +17,7 @@ import { lstat, mkdtemp, readdir, readFile, realpath, rm, writeFile, mkdir } fro
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { Buffer } from '../../lib/utils/buffer.js';
-import { AGAVE_VERSION, BUILD_DOCKERFILE, BUILD_PLATFORM, BUILD_SOURCE_DIR, PLATFORM_TOOLS_VERSION, buildImageTag } from './build-image.js';
+import { AGAVE_VERSION, BUILD_DOCKERFILE, BUILD_PLATFORM, BUILD_SOURCE_DIR, PLATFORM_TOOLS_VERSION, SCRAM_VERSION, buildImageTag } from './build-image.js';
 
 /** Runs a command, as `child_process.spawn` would; replaceable for tests. */
 export type CommandRunner = (command: string, args: string[], options?: { cwd?: string; }) => Promise<{ code: number; stdout: string; stderr: string; }>;
@@ -42,6 +42,7 @@ export interface BuilderInfo {
 	dockerfileSha256: string;
 	agave: string;
 	platformTools: string;
+	scram: string;
 	platform: string;
 }
 
@@ -51,6 +52,7 @@ export function builderInfo(): BuilderInfo {
 		dockerfileSha256: createHash('sha256').update(BUILD_DOCKERFILE).digest('hex'),
 		agave: AGAVE_VERSION,
 		platformTools: PLATFORM_TOOLS_VERSION,
+		scram: SCRAM_VERSION,
 		platform: BUILD_PLATFORM
 	});
 }
@@ -287,29 +289,75 @@ export async function localPackagesOf(source: ContractSource, run: CommandRunner
 	}
 }
 
+function isScramManifestPath(manifest: string): boolean {
+	return(manifest.endsWith('.scram') || manifest === 'scram.toml' || manifest.endsWith('/scram.toml') || manifest.endsWith('\\scram.toml'));
+}
+
+/** Detect whether `source` is a `.scram` / `scram.toml` contract and return its entry path relative to `source.dir`. */
+export async function detectScramEntry(source: ContractSource): Promise<string | undefined> {
+	if (source.manifestPath !== undefined) {
+		const manifest = manifestOf(source);
+		return(isScramManifestPath(manifest) ? manifest : undefined);
+	}
+	if ((await lstat(join(source.dir, 'Cargo.toml')).catch(() => null))?.isFile() === true) {
+		return(undefined);
+	}
+	if ((await lstat(join(source.dir, 'scram.toml')).catch(() => null))?.isFile() === true) {
+		return('scram.toml');
+	}
+	const entries = await readdir(source.dir, { withFileTypes: true }).catch(() => []);
+	const scramFiles = entries.filter((entry) => entry.isFile() && entry.name.endsWith('.scram')).map((entry) => entry.name).sort();
+	const preferred = `${source.package}.scram`;
+	if (scramFiles.includes(preferred)) {
+		return(preferred);
+	}
+	return(scramFiles.length === 1 ? scramFiles[0] : undefined);
+}
+
+/** Compile a `.scram` / `scram.toml` source into a deterministic sBPF Rust crate offline inside the build image. */
+async function compileScramToCrate(source: ContractSource, scramEntry: string, run: CommandRunner): Promise<{ dir: string; source: ContractSource; }> {
+	const crateDir = await mkdtemp(join(tmpdir(), 'keeta-scram-crate-'));
+	try {
+		await inImage(run, source, crateDir, `scram build ${shellQuote(scramEntry)} --target keeta-sbpf -o /out`, `Compiling Scram contract ${source.package}`, { network: false });
+		return({ dir: crateDir, source: { dir: crateDir, manifestPath: 'Cargo.toml', package: source.package }});
+	} catch (error) {
+		await rm(crateDir, { recursive: true, force: true });
+		throw(error);
+	}
+}
+
 /** Build `source.package` in the build image: the program, and its SHA-256. */
 export async function verifiableBuild(source: ContractSource, run: CommandRunner = runCommand): Promise<{ program: Buffer; sha256: string; builder: BuilderInfo; }> {
 	if (!PACKAGE_NAME.test(source.package)) {
 		throw(new Error(`Not a package name: ${source.package}`));
 	}
-	// The package's own manifest: given a workspace's, cargo-build-sbf looks for every member's program.
-	const packageManifest = `${await packageDirOf(source, run)}/Cargo.toml`;
-	const out = await mkdtemp(join(tmpdir(), 'keeta-contract-build-'));
-	const dependencies = await dependencyDir();
+	const scramEntry = await detectScramEntry(source);
+	const prepared = scramEntry === undefined ? undefined : await compileScramToCrate(source, scramEntry, run);
+	const buildSource = prepared?.source ?? source;
 	try {
-		await inImage(run, source, out, `cargo fetch --locked --manifest-path ${shellQuote(packageManifest)}`, `Fetching ${source.package}'s dependencies`, { network: true, dependencies });
-		// The build runs the source's build scripts and macros: offline, with what was fetched.
-		await inImage(run, source, out, `cargo-build-sbf --arch v3 --tools-version ${PLATFORM_TOOLS_VERSION} --manifest-path ${shellQuote(packageManifest)} --sbf-out-dir /out -- --locked --offline`, `Building ${source.package}`, { network: false, dependencies });
-		const path = join(out, `${source.package.replace(/-/gu, '_')}.so`);
-		// The build wrote it, so it is not trusted: a link would read a file of this machine's instead.
-		if ((await lstat(path).catch(() => null))?.isFile() !== true) {
-			throw(new Error(`The build of ${source.package} made no program`));
+		// The package's own manifest: given a workspace's, cargo-build-sbf looks for every member's program.
+		const packageManifest = `${await packageDirOf(buildSource, run)}/Cargo.toml`;
+		const out = await mkdtemp(join(tmpdir(), 'keeta-contract-build-'));
+		const dependencies = await dependencyDir();
+		try {
+			await inImage(run, buildSource, out, `cargo fetch --locked --manifest-path ${shellQuote(packageManifest)}`, `Fetching ${buildSource.package}'s dependencies`, { network: true, dependencies });
+			// The build runs the source's build scripts and macros: offline, with what was fetched.
+			await inImage(run, buildSource, out, `cargo-build-sbf --arch v3 --tools-version ${PLATFORM_TOOLS_VERSION} --manifest-path ${shellQuote(packageManifest)} --sbf-out-dir /out -- --locked --offline`, `Building ${buildSource.package}`, { network: false, dependencies });
+			const path = join(out, `${buildSource.package.replace(/-/gu, '_')}.so`);
+			// The build wrote it, so it is not trusted: a link would read a file of this machine's instead.
+			if ((await lstat(path).catch(() => null))?.isFile() !== true) {
+				throw(new Error(`The build of ${buildSource.package} made no program`));
+			}
+			const program = await readFile(path);
+			return({ program, sha256: createHash('sha256').update(program).digest('hex'), builder: builderInfo() });
+		} finally {
+			await rm(out, { recursive: true, force: true });
+			await rm(dependencies, { recursive: true, force: true });
 		}
-		const program = await readFile(path);
-		return({ program, sha256: createHash('sha256').update(program).digest('hex'), builder: builderInfo() });
 	} finally {
-		await rm(out, { recursive: true, force: true });
-		await rm(dependencies, { recursive: true, force: true });
+		if (prepared !== undefined) {
+			await rm(prepared.dir, { recursive: true, force: true });
+		}
 	}
 }
 
@@ -359,7 +407,7 @@ export async function exportInterface(source: ContractSource, run: CommandRunner
 /** Most bytes of source files a verification keeps, in all, and for one file. */
 const MAX_SOURCE_BYTES = 4 * 1024 * 1024;
 const MAX_FILE_BYTES = 512 * 1024;
-const SOURCE_FILE = /\.(?:rs|toml|lock|md)$/u;
+const SOURCE_FILE = /\.(?:rs|toml|lock|md|scram)$/u;
 
 type SourceFile = { path: string; content: string; };
 
@@ -532,6 +580,17 @@ export async function checkout(repository: string, commit: string, run: CommandR
 }
 
 /**
+ * Collect `.scram` and `scram.toml` source files from a Scram contract directory.
+ */
+async function scramSourceFiles(source: ContractSource, scramEntry: string): Promise<{ files: SourceFile[]; libraries: ContractLibrary[]; }> {
+	const root = resolve(source.dir);
+	const reader = new SourceReader(await realpath(root));
+	const entryDir = resolve(root, scramEntry, '..');
+	const files = await reader.package(root, entryDir);
+	return({ files, libraries: [] });
+}
+
+/**
  * Verify `source` against a contract whose code has `codeHash`: build it,
  * compare, and export its interface and files.
  */
@@ -543,26 +602,36 @@ export async function verifyContract(input: {
 	run?: CommandRunner;
 }): Promise<ContractVerification> {
 	const run = input.run ?? runCommand;
-	const built = await verifiableBuild(input.source, run);
-	const { packages, workspaceDir } = await localPackagesOf(input.source, run);
-	let contractInterface: unknown = null;
+	const scramEntry = await detectScramEntry(input.source);
+	const prepared = scramEntry === undefined ? undefined : await compileScramToCrate(input.source, scramEntry, run);
+	const buildSource = prepared?.source ?? input.source;
 	try {
-		contractInterface = await exportInterface(input.source, run);
-	} catch {
-		/* A contract need not describe its interface */
+		const built = await verifiableBuild(buildSource, run);
+		const { packages, workspaceDir } = await localPackagesOf(buildSource, run);
+		let contractInterface: unknown = null;
+		try {
+			contractInterface = await exportInterface(buildSource, run);
+		} catch {
+			/* A contract need not describe its interface */
+		}
+		const collected = scramEntry === undefined ? await sourceFiles(input.source, packages, workspaceDir) : await scramSourceFiles(input.source, scramEntry);
+		return({
+			format: 'keeta-contract-verification/v1',
+			contract: input.contract,
+			codeHash: input.codeHash.toLowerCase(),
+			builtHash: built.sha256,
+			verified: built.sha256 === input.codeHash.toLowerCase(),
+			source: input.origin,
+			package: input.source.package,
+			manifestPath: scramEntry ?? manifestOf(input.source),
+			builder: built.builder,
+			interface: contractInterface,
+			...collected,
+			verifiedAt: new Date().toISOString()
+		});
+	} finally {
+		if (prepared !== undefined) {
+			await rm(prepared.dir, { recursive: true, force: true });
+		}
 	}
-	return({
-		format: 'keeta-contract-verification/v1',
-		contract: input.contract,
-		codeHash: input.codeHash.toLowerCase(),
-		builtHash: built.sha256,
-		verified: built.sha256 === input.codeHash.toLowerCase(),
-		source: input.origin,
-		package: input.source.package,
-		manifestPath: manifestOf(input.source),
-		builder: built.builder,
-		interface: contractInterface,
-		...await sourceFiles(input.source, packages, workspaceDir),
-		verifiedAt: new Date().toISOString()
-	});
 }

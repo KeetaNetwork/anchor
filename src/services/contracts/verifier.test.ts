@@ -6,6 +6,7 @@ import { afterEach, expect, test } from 'vitest';
 import { Buffer } from '../../lib/utils/buffer.js';
 import type { CommandRunner } from './verify.js';
 import { libraryHash } from './verify.js';
+import { BUILD_DOCKERFILE, BUILD_PLATFORM, SCRAM_VERSION, buildImageTag } from './build-image.js';
 import { ContractVerifier } from './verifier.js';
 
 const cleanup: (() => Promise<void>)[] = [];
@@ -182,4 +183,105 @@ test('refuses requests that could not be checked by anyone else, or that are not
 		expect(typeof body === 'object' && body !== null ? String(Reflect.get(body, 'error')) : '').toMatch(error);
 	}
 	expect(await until(url, CONTRACT, () => true)).toMatchObject({ status: 'none' });
+});
+
+test('build image pins Scram compiler args, sha256sum check, and linux/amd64 platform', () => {
+	expect(BUILD_PLATFORM).toBe('linux/amd64');
+	expect(BUILD_DOCKERFILE).toContain(`ARG SCRAM_VERSION=${SCRAM_VERSION}`);
+	expect(BUILD_DOCKERFILE).toContain('ARG SCRAM_SHA256=');
+	expect(BUILD_DOCKERFILE).toContain('ARG SCRAM_DOWNLOAD_URL=');
+	expect(BUILD_DOCKERFILE).toContain('sha256sum -c -');
+	expect(BUILD_DOCKERFILE).toContain('/usr/local/bin');
+	expect(buildImageTag()).toMatch(/^keeta-contract-build:[0-9a-f]{16}$/u);
+});
+
+test('verifies .scram / scram.toml source by running scram build --target keeta-sbpf offline before cargo-build-sbf', async () => {
+	const program = Buffer.from('scram compiled sbpf program');
+	const codeHash = createHash('sha256').update(program).digest('hex');
+	const calls: string[][] = [];
+	const scramRunner: CommandRunner = async (command, args) => {
+		calls.push([command, ...args]);
+		if (command === 'git') {
+			if (args[0] === 'clone') {
+				const dir = args.at(-1) ?? '';
+				await mkdir(join(dir, 'src'), { recursive: true });
+				await writeFile(join(dir, 'scram.toml'), '[package]\nname = "escrow_scram"\ntarget = "keeta-sbpf"\n');
+				await writeFile(join(dir, 'src', 'escrow.scram'), 'pub fn escrow_id() -> Bytes state_id "escrow" { b"escrow" }\n');
+			}
+			return({ code: 0, stdout: '', stderr: '' });
+		}
+		if (args[0] === 'image') {
+			return({ code: 0, stdout: '', stderr: '' });
+		}
+		const script = args.find((arg) => arg.startsWith('KEETA_STEP='))?.slice('KEETA_STEP='.length) ?? '';
+		const outMount = args[args.indexOf('-v', args.indexOf('-v') + 1) + 1]?.replace(/:\/out$/u, '') ?? '';
+		if (script.includes('scram build')) {
+			await mkdir(join(outMount, 'src'), { recursive: true });
+			await writeFile(join(outMount, 'Cargo.toml'), '[package]\nname = "escrow_scram"\nversion = "0.1.0"\n');
+			await writeFile(join(outMount, 'src', 'lib.rs'), 'pub fn contract_interface() {}\n');
+			return({ code: 0, stdout: '', stderr: '' });
+		}
+		if (script.includes('cargo fetch')) {
+			return({ code: 0, stdout: '', stderr: '' });
+		}
+		if (script.includes('cargo metadata')) {
+			const packages = [
+				{ id: 'escrow_scram 0.1.0', name: 'escrow_scram', version: '0.1.0', manifest_path: '/build/Cargo.toml', source: null }
+			];
+			const resolve = { nodes: [{ id: 'escrow_scram 0.1.0', dependencies: [] }] };
+			return({ code: 0, stdout: JSON.stringify({ packages, resolve, workspace_root: '/build' }), stderr: '' });
+		}
+		if (script.includes('cargo-build-sbf')) {
+			await writeFile(join(outMount, 'escrow_scram.so'), program);
+			return({ code: 0, stdout: '', stderr: '' });
+		}
+		if (script.includes('cargo run')) {
+			return({ code: 0, stdout: JSON.stringify(INTERFACE), stderr: '' });
+		}
+		return({ code: 1, stdout: '', stderr: `unexpected ${script}` });
+	};
+
+	const dataDir = await mkdtemp(join(tmpdir(), 'keeta-verifier-scram-test-'));
+	cleanup.push(async () => await rm(dataDir, { recursive: true, force: true }));
+	const service = new ContractVerifier({
+		dataDir,
+		codeHashOf: async (contract) => (contract === CONTRACT ? codeHash : null),
+		run: scramRunner
+	});
+	const url = await service.start();
+	cleanup.push(async () => await service.stop());
+
+	const request = {
+		contract: CONTRACT,
+		repository: 'https://example.com/scram-contracts.git',
+		commit: COMMIT,
+		package: 'escrow_scram',
+		manifestPath: 'scram.toml'
+	};
+	expect((await post(url, request)).status).toBe(202);
+	const result = await until(url, CONTRACT, (status) => status['status'] === 'done');
+	expect(result['verification']).toMatchObject({
+		format: 'keeta-contract-verification/v1',
+		contract: CONTRACT,
+		verified: true,
+		package: 'escrow_scram',
+		manifestPath: 'scram.toml',
+		builder: {
+			scram: SCRAM_VERSION,
+			platform: 'linux/amd64'
+		},
+		interface: INTERFACE,
+		files: [{ path: 'scram.toml' }, { path: 'src/escrow.scram' }]
+	});
+
+	const dockerRuns = calls.filter((call) => call[0] === 'docker' && call[1] === 'run');
+	const scramIdx = dockerRuns.findIndex((call) => call.join(' ').includes('scram build') && call.join(' ').includes('--target keeta-sbpf'));
+	const sbfIdx = dockerRuns.findIndex((call) => call.join(' ').includes('cargo-build-sbf --arch v3'));
+	expect(scramIdx).toBeGreaterThanOrEqual(0);
+	expect(sbfIdx).toBeGreaterThan(scramIdx);
+	expect(dockerRuns[scramIdx]?.join(' ')).toContain('--network none');
+
+	const servedScram = await fetch(new URL(`api/verifications/${CONTRACT}/files/src/escrow.scram`, url));
+	expect(servedScram.status).toBe(200);
+	expect(await servedScram.text()).toContain('state_id "escrow"');
 });

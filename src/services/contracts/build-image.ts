@@ -17,6 +17,15 @@ export const AGAVE_VERSION = 'v4.3.2';
 /** The platform tools (`rustc` and LLVM for sBPF) it builds with. */
 export const PLATFORM_TOOLS_VERSION = 'v1.57';
 
+/** The Scram compiler version pinned for `.scram` contract builds. */
+export const SCRAM_VERSION = '1.0.0';
+
+/** Optional SHA-256 of the Scram CLI release archive when fetched at image build time. */
+export const SCRAM_SHA256 = '';
+
+/** Optional URL of the Scram CLI release archive when fetched at image build time. */
+export const SCRAM_DOWNLOAD_URL = '';
+
 /** Builds are for one platform, so their output does not depend on the host's. */
 export const BUILD_PLATFORM = 'linux/amd64';
 
@@ -30,6 +39,17 @@ export const BUILD_DOCKERFILE: string = [
 	'RUN apt-get update && apt-get install -y --no-install-recommends bzip2 ca-certificates curl git && rm -rf /var/lib/apt/lists/*',
 	`RUN sh -c "$(curl -sSfL https://release.anza.xyz/${AGAVE_VERSION}/install)"`,
 	'ENV PATH="/root/.local/share/solana/install/active_release/bin:$PATH"',
+	`ARG SCRAM_VERSION=${SCRAM_VERSION}`,
+	`ARG SCRAM_SHA256=${SCRAM_SHA256}`,
+	`ARG SCRAM_DOWNLOAD_URL=${SCRAM_DOWNLOAD_URL}`,
+	'RUN if [ -n "${SCRAM_DOWNLOAD_URL}" ]; then \\',
+	'\ttest -n "${SCRAM_SHA256}" \\',
+	'\t&& curl -fsSL "${SCRAM_DOWNLOAD_URL}" -o /tmp/scram.tar.gz \\',
+	'\t&& echo "${SCRAM_SHA256}  /tmp/scram.tar.gz" | sha256sum -c - \\',
+	'\t&& tar -xzf /tmp/scram.tar.gz -C /usr/local/bin scram \\',
+	'\t&& chmod 755 /usr/local/bin/scram \\',
+	'\t&& rm -f /tmp/scram.tar.gz; \\',
+	'fi',
 	'# Fetch the platform tools into the image, so builds do not download them',
 	'RUN cargo new --lib /tmp/warm && cd /tmp/warm \\',
 	'\t&& printf \'[lib]\\ncrate-type = ["cdylib"]\\n\' >> Cargo.toml \\',
