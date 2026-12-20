@@ -35,7 +35,7 @@ import {
 import type { ServiceMetadata, ServiceMetadataAuthenticationType } from '../../lib/resolver.js';
 import { KeetaAnchorMetadataServer } from '../../lib/anchor-metadata-server.js';
 import { KeetaAnchorUserError } from '../../lib/error.js';
-import { verifyBodyAuth, verifyURLAuth } from '../../lib/http-server/common.js';
+import { assertUserInput, verifyBodyAuth, verifyURLAuth } from '../../lib/http-server/common.js';
 
 export interface KeetaAnchorNotificationServerConfig extends KeetaAnchorMetadataServerConfig {
 	homepage?: string | (() => Promise<string> | string);
@@ -96,7 +96,7 @@ export class KeetaNetNotificationAnchorHTTPServer extends KeetaAnchorMetadataSer
 		const registerTargetHandler = this.notification.registerTarget;
 		if (registerTargetHandler) {
 			routes['POST /api/target'] = async (_params, body, _ignore_headers, url) => {
-				const raw = assertKeetaNotificationAnchorRegisterTargetRequestJSON(body);
+				const raw = assertUserInput(assertKeetaNotificationAnchorRegisterTargetRequestJSON, body);
 				const account = await verifyBodyAuth(this.requestAuthContext('POST', url, body), raw, getNotificationRegisterTargetRequestSignable, this.resolvedCertificateChainRequirement);
 				const request: Required<KeetaNotificationAnchorRegisterTargetRequest> = { ...raw, account };
 				const registerResponse = await registerTargetHandler(request);
@@ -135,7 +135,7 @@ export class KeetaNetNotificationAnchorHTTPServer extends KeetaAnchorMetadataSer
 		if (deleteTargetHandler) {
 			// XXX:TODO should this be post with body or delete with URL param? Delete with URL param is more RESTful but can be more difficult to call from some clients and doesn't allow for a request body (so all data must be in the URL or signature)
 			routes['POST /api/delete-target'] = async (_params, body, _ignore_headers, url) => {
-				const raw = assertKeetaNotificationAnchorDeleteTargetRequestJSON(body);
+				const raw = assertUserInput(assertKeetaNotificationAnchorDeleteTargetRequestJSON, body);
 				const account = await verifyBodyAuth(this.requestAuthContext('POST', url, body), raw, getNotificationDeleteTargetRequestSignable, this.resolvedCertificateChainRequirement);
 				const request: Required<KeetaNotificationAnchorDeleteTargetRequest> = { ...raw, account };
 				const deleteResponse = await deleteTargetHandler(request);
@@ -150,7 +150,7 @@ export class KeetaNetNotificationAnchorHTTPServer extends KeetaAnchorMetadataSer
 		const createSubscriptionHandler = this.notification.createSubscription;
 		if (createSubscriptionHandler) {
 			routes['POST /api/subscription'] = async (_params, body, _ignore_headers, url) => {
-				const raw = assertKeetaNotificationAnchorCreateSubscriptionRequestJSON(body);
+				const raw = assertUserInput(assertKeetaNotificationAnchorCreateSubscriptionRequestJSON, body);
 
 				let subscription: NotificationSubscriptionArguments;
 				if (raw.subscription.type === 'RECEIVE_FUNDS') {
@@ -214,7 +214,7 @@ export class KeetaNetNotificationAnchorHTTPServer extends KeetaAnchorMetadataSer
 		const deleteSubscriptionHandler = this.notification.deleteSubscription;
 		if (deleteSubscriptionHandler) {
 			routes['POST /api/delete-subscription'] = async (_params, body, _ignore_headers, url) => {
-				const raw = assertKeetaNotificationAnchorDeleteSubscriptionRequestJSON(body);
+				const raw = assertUserInput(assertKeetaNotificationAnchorDeleteSubscriptionRequestJSON, body);
 				const account = await verifyBodyAuth(this.requestAuthContext('POST', url, body), raw, getNotificationDeleteSubscriptionRequestSignable, this.resolvedCertificateChainRequirement);
 				const request: Required<KeetaNotificationAnchorDeleteSubscriptionRequest> = { ...raw, account };
 				const deleteResponse = await deleteSubscriptionHandler(request);

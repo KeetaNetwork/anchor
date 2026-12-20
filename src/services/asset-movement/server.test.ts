@@ -11,6 +11,7 @@ import { isKeetaAssetMovementAnchorGetAccountStatusResponse } from './common.gen
 import { signRequest } from '../../lib/http-server/request-signing.js';
 import { MemoryReplayGuard } from '../../lib/http-server/replay-guard.js';
 import { SignData } from '../../lib/utils/signing.js';
+import { sendJSON } from '../../lib/utils/tests/http.js';
 
 function makeServerConfig(overrides: Partial<KeetaAnchorAssetMovementServerConfig> = {}): KeetaAnchorAssetMovementServerConfig {
 	const asset = KeetaNet.lib.Account.fromSeed(KeetaNet.lib.Account.generateRandomSeed(), 0, KeetaNet.lib.Account.AccountKeyAlgorithm.TOKEN);
@@ -356,4 +357,54 @@ test('Asset Movement Server accepts share-KYC bodies over the 1 MiB default and 
 	expect(receivedSizes).toEqual([ attributes.length ]);
 
 	expect(await post('/api/initiateTransfer')).toBe(413);
+});
+
+test('Asset Movement Server answers 400 naming the field for a request body that fails the type check', async function() {
+	const baseConfig = makeServerConfig();
+	await using server = new KeetaNetAssetMovementAnchorHTTPServer({
+		...baseConfig,
+		assetMovement: {
+			...baseConfig.assetMovement,
+			initiateTransfer: function() {
+				return(Promise.reject(new KeetaAnchorUserError('not implemented')));
+			}
+		}
+	});
+	await server.start();
+
+	expect(await sendJSON(new URL('/api/initiateTransfer', server.url), { asset: 'X', from: { location: 'chain:keeta:123' }, to: { location: 'chain:evm:123', recipient: '0x0' }, value: 5 })).toMatchObject({
+		status: 400,
+		body: {
+			ok: false,
+			name: 'KeetaAnchorUserValidationError',
+			data: { fields: [{ path: 'value', receivedValue: 5 }] }
+		}
+	});
+
+	expect(await sendJSON(new URL('/api/createPersistentForwarding', server.url), [])).toMatchObject({
+		status: 400,
+		body: { ok: false, name: 'KeetaAnchorUserValidationError' }
+	});
+
+	/*
+	 * A body that passes the request check but whose signed field carries
+	 * an extra key fails the HTTP signed-field check before the signature
+	 * is verified
+	 */
+	const account = KeetaNet.lib.Account.fromSeed(KeetaNet.lib.Account.generateRandomSeed(), 0);
+	expect(await sendJSON(new URL('/api/initiateTransfer', server.url), {
+		asset: 'USD',
+		from: { location: 'chain:keeta:123' },
+		to: { location: 'chain:evm:123', recipient: '0x0' },
+		value: '5',
+		account: account.publicKeyString.get(),
+		signed: { nonce: 'n', timestamp: 't', signature: 's', extra: 1 }
+	})).toMatchObject({
+		status: 400,
+		body: {
+			ok: false,
+			name: 'KeetaAnchorUserValidationError',
+			data: { fields: [{ path: 'extra' }] }
+		}
+	});
 });
