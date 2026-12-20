@@ -15,7 +15,9 @@ import type {
 	KeetaUsernameAnchorClaimRequestPayload,
 	KeetaUsernameAnchorUsernameWithAccount,
 	KeetaUsernameAnchorSearchRequestParameters,
-	KeetaUsernameAnchorResolveResponseJSON
+	KeetaUsernameAnchorResolveResponseJSON,
+	KeetaUsernameAnchorPageRequestParameters,
+	KeetaUsernameAnchorUsernameChange
 } from './common.js';
 import {
 	isKeetaUsernameAnchorResolveResponseJSON,
@@ -32,7 +34,12 @@ import {
 	getUsernameReleaseSignable,
 	isKeetaUsernameAnchorReleaseResponseJSON,
 	formatGloballyIdentifiableUsername,
-	isKeetaUsernameAnchorSearchResponseJSON
+	isKeetaUsernameAnchorSearchResponseJSON,
+	isKeetaUsernameAnchorListResponseJSON,
+	isKeetaUsernameAnchorChangesResponseJSON,
+	isUsernameCursorValid,
+	USERNAME_MAX_PAGE_SIZE,
+	USERNAME_CURSOR_MAX_LENGTH
 } from './common.js';
 import type { ExtractOk, HTTPSignedField } from '../../lib/http-server/common.js';
 import { assertNever } from '../../lib/utils/never.js';
@@ -91,6 +98,12 @@ function validateURL(url: string | undefined): URL {
 	}
 
 	return(new URL(url));
+}
+
+function assertResponseCursorValid(cursor: string | undefined, name: string): asserts cursor is string {
+	if (!isUsernameCursorValid(cursor)) {
+		throw(new Error(`Invalid ${name} from username provider`));
+	}
 }
 
 async function getEndpoints(resolver: Resolver, criteria: ServiceSearchCriteria<'username'>, shared?: SharedLookupCriteria, logger?: Logger): Promise<GetEndpointsResult | null> {
@@ -206,6 +219,11 @@ export interface KeetaUsernameAnchorUsernameWithAccountAndProvider extends Keeta
 	providerID: ProviderID;
 	globallyIdentifiableUsername: GloballyIdentifiableUsername;
 }
+
+export type KeetaUsernameAnchorUsernameChangeWithProvider = KeetaUsernameAnchorUsernameChange & {
+	providerID: ProviderID;
+	globallyIdentifiableUsername: GloballyIdentifiableUsername;
+};
 
 class KeetaUsernameAnchorProvider extends KeetaUsernameAnchorBase {
 	readonly serviceInfo: KeetaUsernameServiceInfo;
@@ -557,6 +575,147 @@ class KeetaUsernameAnchorProvider extends KeetaUsernameAnchorBase {
 		});
 
 		return({ results });
+	}
+
+	/**
+	 * Send a `list` or `changes` request after checking its parameters.
+	 * Returns the response body.
+	 */
+	async #fetchPage(operationName: 'list' | 'changes', cursor: string | undefined, limit: number | undefined): Promise<unknown> {
+		const endpoint = await this.#getOperation(operationName);
+
+		if (endpoint.options.authentication.type !== 'none') {
+			throw(new Error(`Username ${operationName} operation does not currently support authenticated endpoints`));
+		}
+
+		if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 1)) {
+			throw(new KeetaAnchorUserValidationError({ fields: [{ path: 'limit', message: 'limit must be a positive integer', receivedValue: limit }] }));
+		}
+
+		if (cursor !== undefined && !isUsernameCursorValid(cursor)) {
+			throw(new KeetaAnchorUserValidationError({ fields: [{ path: 'cursor', message: `cursor must be between 1-${USERNAME_CURSOR_MAX_LENGTH} characters` }] }));
+		}
+
+		const urlWithParameters = new URL(endpoint.url().toString());
+		if (cursor !== undefined) {
+			urlWithParameters.searchParams.set('cursor', cursor);
+		}
+
+		if (limit !== undefined) {
+			urlWithParameters.searchParams.set('limit', String(limit));
+		}
+
+		const response = await fetch(urlWithParameters, {
+			method: 'GET',
+			headers: { 'Accept': 'application/json' }
+		});
+
+		try {
+			return(await response.json());
+		} catch (error) {
+			throw(new Error(`Failed to parse username ${operationName} response as JSON: ${error}`));
+		}
+	}
+
+	/**
+	 * List the usernames of this provider, one page per call. Pass the
+	 * `nextCursor` of a page to get the next page. The last page has no
+	 * `nextCursor`. The first page also carries `changesCursor`.
+	 * `getUsernameChanges` continues from it once all pages are read.
+	 * @param parameters The cursor of the page to get, and the largest number of results to return
+	 * @returns One page of usernames, and the cursors to continue from
+	 */
+	async listUsernames(parameters: KeetaUsernameAnchorPageRequestParameters = {}): Promise<{ results: KeetaUsernameAnchorUsernameWithAccountAndProvider[]; nextCursor?: string; changesCursor?: string; }> {
+		const { cursor, limit } = parameters;
+		const responseJSON = await this.#fetchPage('list', cursor, limit);
+
+		if (!isKeetaUsernameAnchorListResponseJSON(responseJSON)) {
+			throw(new Error('Invalid response from username provider list endpoint'));
+		}
+
+		if (!responseJSON.ok) {
+			throw(await this.#parseResponseError(responseJSON));
+		}
+
+		if (responseJSON.results.length > Math.min(limit ?? USERNAME_MAX_PAGE_SIZE, USERNAME_MAX_PAGE_SIZE)) {
+			throw(new Error('Username provider returned more results than the limit'));
+		}
+
+		if (responseJSON.nextCursor !== undefined) {
+			assertResponseCursorValid(responseJSON.nextCursor, 'nextCursor');
+			if (responseJSON.nextCursor === cursor) {
+				throw(new Error('Username provider returned the requested cursor as nextCursor'));
+			}
+		}
+
+		/* Only the first page carries `changesCursor`. One from a later page would lose changes. */
+		let changesCursor: string | undefined;
+		if (cursor === undefined) {
+			assertResponseCursorValid(responseJSON.changesCursor, 'changesCursor');
+			changesCursor = responseJSON.changesCursor;
+		}
+
+		const results = responseJSON.results.map((result) => {
+			this.#assertProviderIssuedNameValid(result.username);
+
+			return(this.#toKeetaUsernameAnchorUsernameWithAccountAndProvider(result));
+		});
+
+		return({
+			results,
+			...(responseJSON.nextCursor !== undefined ? { nextCursor: responseJSON.nextCursor } : {}),
+			...(changesCursor !== undefined ? { changesCursor } : {})
+		});
+	}
+
+	/**
+	 * Get the changes to usernames of this provider after a cursor, one
+	 * page per call, in the order the provider applied them. Pass the
+	 * `nextCursor` of a page to get the next page. An empty page means
+	 * there are no newer changes yet.
+	 * @param parameters The cursor to continue from (`changesCursor` of a list, or `nextCursor` of a previous page), and the largest number of changes to return
+	 * @returns One page of changes, and the cursor to continue from
+	 */
+	async getUsernameChanges(parameters: KeetaUsernameAnchorPageRequestParameters = {}): Promise<{ changes: KeetaUsernameAnchorUsernameChangeWithProvider[]; nextCursor: string; }> {
+		const { cursor, limit } = parameters;
+		const responseJSON = await this.#fetchPage('changes', cursor, limit);
+
+		if (!isKeetaUsernameAnchorChangesResponseJSON(responseJSON)) {
+			throw(new Error('Invalid response from username provider changes endpoint'));
+		}
+
+		if (!responseJSON.ok) {
+			throw(await this.#parseResponseError(responseJSON));
+		}
+
+		if (responseJSON.changes.length > Math.min(limit ?? USERNAME_MAX_PAGE_SIZE, USERNAME_MAX_PAGE_SIZE)) {
+			throw(new Error('Username provider returned more changes than the limit'));
+		}
+
+		assertResponseCursorValid(responseJSON.nextCursor, 'nextCursor');
+		if (responseJSON.changes.length > 0 && responseJSON.nextCursor === cursor) {
+			throw(new Error('Username provider returned the requested cursor as nextCursor'));
+		}
+
+		const changes = responseJSON.changes.map((change): KeetaUsernameAnchorUsernameChangeWithProvider => {
+			this.#assertProviderIssuedNameValid(change.username);
+
+			const common = {
+				id: change.id,
+				timestamp: change.timestamp,
+				username: change.username,
+				providerID: this.providerID,
+				globallyIdentifiableUsername: formatGloballyIdentifiableUsername(change.username, String(this.providerID))
+			};
+
+			if (change.type === 'claim') {
+				return({ ...common, type: 'claim', account: KeetaNetLib.Account.toAccount(change.account) });
+			}
+
+			return({ ...common, type: 'release' });
+		});
+
+		return({ changes, nextCursor: responseJSON.nextCursor });
 	}
 }
 
