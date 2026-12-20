@@ -128,7 +128,7 @@ describe('Storage Server', function() {
 				method: 'POST' as const,
 				headers: { 'Content-Type': 'application/json' },
 				body: 'not valid json',
-				expectedStatus: 500,
+				expectedStatus: 400,
 				verifyOkIsFalse: false
 			},
 			{

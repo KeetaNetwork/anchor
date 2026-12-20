@@ -632,7 +632,7 @@ export abstract class KeetaNetAnchorHTTPServer<ConfigType extends KeetaAnchorHTT
 							// eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
 							bodyData = JSON.parse(data.toString('utf-8'));
 						} catch {
-							throw(new Error('Invalid JSON data'));
+							throw(new KeetaAnchorUserError('Invalid JSON data'));
 						}
 					} else if (data.length > 0) {
 						throw(new KeetaAnchorUserError('Unsupported content type'));
