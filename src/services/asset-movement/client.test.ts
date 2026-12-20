@@ -103,6 +103,7 @@ test('Asset Movement Anchor Client Test', async function() {
 			description: { type: 'plaintext', content: 'Test anchor details' },
 			logo: 'https://example.com/anchor-logo.png'
 		},
+		supportURL: 'https://example.com/anchor-support',
 		disclaimers: [
 			{ purpose: 'general', content: { type: 'markdown', content: 'Test Disclaimer' }}
 		]
@@ -385,6 +386,11 @@ test('Asset Movement Anchor Client Test', async function() {
 					// eslint-disable-next-line @typescript-eslint/no-explicit-any, @typescript-eslint/consistent-type-assertions, @typescript-eslint/no-unsafe-assignment
 					Test: await server.serviceMetadata() as any,
 					Test2: {
+						/* Not built by a server, so nothing rejected this http: supportURL before publishing */
+						legal: {
+							anchorDetails: { name: 'Test2 Anchor' },
+							supportURL: 'http://example.com/anchor-support'
+						},
 						operations: {
 							getTransferStatus: `${serverURL}/api/getTransferStatus/{id}`,
 							createPersistentForwarding: `${serverURL}/api/createPersistentForwarding`
@@ -478,6 +484,24 @@ test('Asset Movement Anchor Client Test', async function() {
 		expect(testProvider?.serviceInfo.legal).toEqual(testLegalField);
 		expect(testProvider.serviceInfo.legal?.anchorDetails).toEqual(testLegalField.anchorDetails);
 		expect(testProvider.getLegalDisclaimers()).toEqual(testLegalField.disclaimers);
+
+		/* An http: supportURL is dropped on resolve while the rest of legal is kept */
+		const test2Provider = await assetTransferClient.getProviderByID('Test2');
+		expect(test2Provider?.serviceInfo.legal).toEqual({ anchorDetails: { name: 'Test2 Anchor' }});
+
+		/* A server configured with an http: supportURL refuses to build its metadata */
+		await using misconfiguredServer = new KeetaNetAssetMovementAnchorHTTPServer({
+			...(logger ? { logger: logger } : {}),
+			assetMovement: {
+				legal: { ...testLegalField, supportURL: 'http://example.com/anchor-support' },
+				supportedAssets: [],
+				getTransferStatus: async function() {
+					return({ transaction: testTransaction });
+				}
+			}
+		});
+		await misconfiguredServer.start();
+		await expect(misconfiguredServer.serviceMetadata()).rejects.toThrow('Invalid supportURL protocol');
 
 		/* Expect custom token metadata to be resolved correctly */
 		expect(testProvider.serviceInfo.locationMetadata).toEqual(validLocationMetadata);

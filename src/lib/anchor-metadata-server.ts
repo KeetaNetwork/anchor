@@ -2,6 +2,7 @@ import type { KeetaAnchorHTTPServerConfig, Routes } from './http-server/index.js
 import { parseSignatureFromURL } from './http-server/common.js';
 import type { SignableAccount } from './utils/signing.js';
 import type { SharedAnchorMetadataSignedExtension } from './metadata.types.js';
+import { assertSupportURL } from './metadata.types.js';
 import { KeetaNetAnchorHTTPServer } from './http-server/index.js';
 import { SignData, VerifySignedData, objectToSignable } from './utils/signing.js';
 import type { SignableServiceMetadata } from './anchor-metadata-signing.js';
@@ -113,7 +114,16 @@ export abstract class KeetaAnchorMetadataServer<
 	protected abstract buildServiceMetadata(): Promise<Built>;
 
 	async serviceMetadata(): Promise<Built & SharedAnchorMetadataSignedExtension> {
-		const built = await this.buildServiceMetadata();
+		let built = await this.buildServiceMetadata();
+
+		/*
+		 * Refuse to publish (and sign) a supportURL that every client
+		 * would drop, and publish the normalized URL that was validated
+		 */
+		const supportURL = built.legal?.supportURL;
+		if (supportURL !== undefined) {
+			built = { ...built, legal: { ...built.legal, supportURL: assertSupportURL(supportURL) }};
+		}
 
 		const signer = this.#metadataSigner;
 		if (signer === undefined) {
