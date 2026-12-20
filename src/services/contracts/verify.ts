@@ -15,7 +15,7 @@ import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { lstat, mkdtemp, readdir, readFile, realpath, rm, writeFile, mkdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { Buffer } from '../../lib/utils/buffer.js';
 import { AGAVE_VERSION, BUILD_DOCKERFILE, BUILD_PLATFORM, BUILD_SOURCE_DIR, PLATFORM_TOOLS_VERSION, SCRAM_VERSION, buildImageTag } from './build-image.js';
 
@@ -230,11 +230,19 @@ export interface LocalPackage {
  * dependencies, such as the contract SDK. These are what a verification
  * shows as the source; registry crates are pinned by the lock file instead.
  */
-export async function localPackagesOf(source: ContractSource, run: CommandRunner = runCommand): Promise<{ packages: LocalPackage[]; workspaceDir: string | undefined; }> {
+export async function localPackagesOf(source: ContractSource, run: CommandRunner = runCommand, options?: { locked?: boolean; }): Promise<{ packages: LocalPackage[]; workspaceDir: string | undefined; }> {
+	if (!PACKAGE_NAME.test(source.package)) {
+		throw(new Error(`Not a package name: ${source.package}`));
+	}
+	const scramEntry = await detectScramEntry(source);
+	const prepared = scramEntry === undefined ? undefined : await compileScramToCrate(source, scramEntry, run);
+	const buildSource = prepared?.source ?? source;
+	const useLocked = options?.locked ?? (scramEntry === undefined && (await hasCargoLock(buildSource)));
+	const lockFlag = useLocked ? ' --locked' : '';
 	const out = await mkdtemp(join(tmpdir(), 'keeta-contract-metadata-'));
 	try {
 		// Resolving downloads the dependencies' manifests, and runs none of their code.
-		const metadata: unknown = JSON.parse(await inImage(run, source, out, `cargo metadata --format-version 1 --locked --manifest-path ${shellQuote(manifestOf(source))}`, 'Reading the source\'s dependencies', { network: true }));
+		const metadata: unknown = JSON.parse(await inImage(run, buildSource, out, `cargo metadata --format-version 1${lockFlag} --manifest-path ${shellQuote(manifestOf(buildSource))}`, 'Reading the source\'s dependencies', { network: true }));
 		const field = (value: unknown, name: string): unknown => (typeof value === 'object' && value !== null ? Reflect.get(value, name) : undefined);
 		const packagesField = field(metadata, 'packages');
 		const packages: unknown[] = Array.isArray(packagesField) ? packagesField : [];
@@ -250,7 +258,7 @@ export async function localPackagesOf(source: ContractSource, run: CommandRunner
 				dependencies.set(id, Array.isArray(on) ? on.filter((entry): entry is string => typeof entry === 'string') : []);
 			}
 		}
-		const start = packages.find((entry) => field(entry, 'name') === source.package);
+		const start = packages.find((entry) => field(entry, 'name') === buildSource.package);
 		const startId = field(start, 'id');
 		const reached = new Set<string>();
 		for (let pending = typeof startId === 'string' ? [startId] : []; pending.length > 0;) {
@@ -286,11 +294,86 @@ export async function localPackagesOf(source: ContractSource, run: CommandRunner
 		});
 	} finally {
 		await rm(out, { recursive: true, force: true });
+		if (prepared !== undefined) {
+			await rm(prepared.dir, { recursive: true, force: true });
+		}
 	}
 }
 
 function isScramManifestPath(manifest: string): boolean {
 	return(manifest.endsWith('.scram') || manifest === 'scram.toml' || manifest.endsWith('/scram.toml') || manifest.endsWith('\\scram.toml'));
+}
+
+async function hasCargoLock(source: ContractSource): Promise<boolean> {
+	const rootLock = (await lstat(join(source.dir, 'Cargo.lock')).catch(() => null))?.isFile() === true;
+	if (rootLock) {
+		return(true);
+	}
+	const manifestDir = dirname(join(source.dir, manifestOf(source)));
+	return((await lstat(join(manifestDir, 'Cargo.lock')).catch(() => null))?.isFile() === true);
+}
+
+/** Parse `[package]` `entry` and `name` from a `scram.toml` manifest when present. */
+export function parseScramManifest(toml: string): { entry?: string; name?: string; dependencies: string[]; } {
+	let section = '';
+	let entry: string | undefined;
+	let name: string | undefined;
+	const dependencies: string[] = [];
+	for (const rawLine of toml.split(/\r?\n/u)) {
+		const line = rawLine.replace(/#.*$/u, '').trim();
+		if (line === '') {
+			continue;
+		}
+		const secMatch = /^\[([^\]]+)\]$/u.exec(line);
+		if (secMatch?.[1] !== undefined) {
+			section = secMatch[1].trim();
+			continue;
+		}
+		const kvMatch = /^([A-Za-z0-9_-]+)\s*=\s*"([^"]*)"/u.exec(line);
+		if (kvMatch?.[1] === undefined || kvMatch[2] === undefined) {
+			continue;
+		}
+		const [, key, value] = kvMatch;
+		if (section === 'package') {
+			if (key === 'entry' && value !== '') {
+				entry = value;
+			} else if (key === 'name' && value !== '') {
+				name = value;
+			}
+		} else if (section === 'dependencies' && value !== '') {
+			dependencies.push(value);
+		}
+	}
+	return({
+		...(entry !== undefined ? { entry } : {}),
+		...(name !== undefined ? { name } : {}),
+		dependencies
+	});
+}
+
+async function resolveScramBuildTarget(source: ContractSource, scramEntry: string): Promise<{ entry: string; packageName: string; }> {
+	if (scramEntry.endsWith('.scram')) {
+		return({ entry: scramEntry, packageName: source.package });
+	}
+	const root = await realpath(resolve(source.dir));
+	const manifestFull = join(root, scramEntry);
+	const realManifest = await realpath(manifestFull).catch(() => null);
+	if (realManifest === null || !isInside(root, realManifest)) {
+		throw(new Error('scram.toml must be inside the source'));
+	}
+	const parsed = parseScramManifest(await readFile(realManifest, 'utf-8'));
+	const packageName = parsed.name !== undefined && PACKAGE_NAME.test(parsed.name) ? parsed.name : source.package;
+	if (parsed.entry === undefined) {
+		return({ entry: scramEntry, packageName });
+	}
+	if (parsed.entry.startsWith('/') || parsed.entry.split(/[\\/]/u).includes('..')) {
+		throw(new Error('The Scram entry path must be inside the package'));
+	}
+	const entryRel = relative(root, resolve(dirname(realManifest), parsed.entry)).split(sep).join('/');
+	if (entryRel.startsWith('..') || isAbsolute(entryRel)) {
+		throw(new Error('The Scram entry path must be inside the source'));
+	}
+	return({ entry: entryRel, packageName });
 }
 
 /** Detect whether `source` is a `.scram` / `scram.toml` contract and return its entry path relative to `source.dir`. */
@@ -316,10 +399,11 @@ export async function detectScramEntry(source: ContractSource): Promise<string |
 
 /** Compile a `.scram` / `scram.toml` source into a deterministic sBPF Rust crate offline inside the build image. */
 async function compileScramToCrate(source: ContractSource, scramEntry: string, run: CommandRunner): Promise<{ dir: string; source: ContractSource; }> {
+	const target = await resolveScramBuildTarget(source, scramEntry);
 	const crateDir = await mkdtemp(join(tmpdir(), 'keeta-scram-crate-'));
 	try {
-		await inImage(run, source, crateDir, `scram build ${shellQuote(scramEntry)} --target keeta-sbpf -o /out`, `Compiling Scram contract ${source.package}`, { network: false });
-		return({ dir: crateDir, source: { dir: crateDir, manifestPath: 'Cargo.toml', package: source.package }});
+		await inImage(run, source, crateDir, `scram build ${shellQuote(target.entry)} --target keeta-sbpf --package-name ${shellQuote(target.packageName)} -o /out`, `Compiling Scram contract ${target.packageName}`, { network: false });
+		return({ dir: crateDir, source: { dir: crateDir, manifestPath: 'Cargo.toml', package: target.packageName }});
 	} catch (error) {
 		await rm(crateDir, { recursive: true, force: true });
 		throw(error);
@@ -327,22 +411,25 @@ async function compileScramToCrate(source: ContractSource, scramEntry: string, r
 }
 
 /** Build `source.package` in the build image: the program, and its SHA-256. */
-export async function verifiableBuild(source: ContractSource, run: CommandRunner = runCommand): Promise<{ program: Buffer; sha256: string; builder: BuilderInfo; }> {
+export async function verifiableBuild(source: ContractSource, run: CommandRunner = runCommand, options?: { locked?: boolean; }): Promise<{ program: Buffer; sha256: string; builder: BuilderInfo; }> {
 	if (!PACKAGE_NAME.test(source.package)) {
 		throw(new Error(`Not a package name: ${source.package}`));
 	}
 	const scramEntry = await detectScramEntry(source);
 	const prepared = scramEntry === undefined ? undefined : await compileScramToCrate(source, scramEntry, run);
 	const buildSource = prepared?.source ?? source;
+	const useLocked = options?.locked ?? (scramEntry === undefined && (await hasCargoLock(buildSource)));
+	const fetchFlags = useLocked ? '--locked ' : '';
+	const sbfTailFlags = useLocked ? '--locked --offline' : '--offline';
 	try {
 		// The package's own manifest: given a workspace's, cargo-build-sbf looks for every member's program.
 		const packageManifest = `${await packageDirOf(buildSource, run)}/Cargo.toml`;
 		const out = await mkdtemp(join(tmpdir(), 'keeta-contract-build-'));
 		const dependencies = await dependencyDir();
 		try {
-			await inImage(run, buildSource, out, `cargo fetch --locked --manifest-path ${shellQuote(packageManifest)}`, `Fetching ${buildSource.package}'s dependencies`, { network: true, dependencies });
+			await inImage(run, buildSource, out, `cargo fetch ${fetchFlags}--manifest-path ${shellQuote(packageManifest)}`, `Fetching ${buildSource.package}'s dependencies`, { network: true, dependencies });
 			// The build runs the source's build scripts and macros: offline, with what was fetched.
-			await inImage(run, buildSource, out, `cargo-build-sbf --arch v3 --tools-version ${PLATFORM_TOOLS_VERSION} --manifest-path ${shellQuote(packageManifest)} --sbf-out-dir /out -- --locked --offline`, `Building ${buildSource.package}`, { network: false, dependencies });
+			await inImage(run, buildSource, out, `cargo-build-sbf --arch v3 --tools-version ${PLATFORM_TOOLS_VERSION} --manifest-path ${shellQuote(packageManifest)} --sbf-out-dir /out -- ${sbfTailFlags}`, `Building ${buildSource.package}`, { network: false, dependencies });
 			const path = join(out, `${buildSource.package.replace(/-/gu, '_')}.so`);
 			// The build wrote it, so it is not trusted: a link would read a file of this machine's instead.
 			if ((await lstat(path).catch(() => null))?.isFile() !== true) {
@@ -386,21 +473,27 @@ export async function exportInterface(source: ContractSource, run: CommandRunner
 	if (!PACKAGE_NAME.test(source.package)) {
 		throw(new Error(`Not a package name: ${source.package}`));
 	}
+	const scramEntry = await detectScramEntry(source);
+	const prepared = scramEntry === undefined ? undefined : await compileScramToCrate(source, scramEntry, run);
+	const buildSource = prepared?.source ?? source;
 	const out = await mkdtemp(join(tmpdir(), 'keeta-contract-interface-'));
 	const dependencies = await dependencyDir();
 	try {
-		const exporter = interfaceExporter(`${BUILD_SOURCE_DIR}/${await packageDirOf(source, run)}`, source.package);
+		const exporter = interfaceExporter(`${BUILD_SOURCE_DIR}/${await packageDirOf(buildSource, run)}`, buildSource.package);
 		await writeFile(join(out, 'Cargo.toml'), exporter.manifest);
 		await mkdir(join(out, 'src'));
 		await writeFile(join(out, 'src', 'main.rs'), exporter.main);
 		// Fetch, keeping the lock file it resolves; then build and run the exporter, which runs the source's code, offline.
-		await inImage(run, source, out, 'cp -a /out /tmp/export && cargo fetch --manifest-path /tmp/export/Cargo.toml && cp /tmp/export/Cargo.lock /out/Cargo.lock', `Fetching ${source.package}'s interface exporter`, { network: true, dependencies });
-		const printed = await inImage(run, source, out, 'cp -a /out /tmp/export && cargo run --quiet --offline --locked --manifest-path /tmp/export/Cargo.toml', `Exporting ${source.package}'s interface`, { network: false, dependencies });
+		await inImage(run, buildSource, out, 'cp -a /out /tmp/export && cargo fetch --manifest-path /tmp/export/Cargo.toml && cp /tmp/export/Cargo.lock /out/Cargo.lock', `Fetching ${buildSource.package}'s interface exporter`, { network: true, dependencies });
+		const printed = await inImage(run, buildSource, out, 'cp -a /out /tmp/export && cargo run --quiet --offline --locked --manifest-path /tmp/export/Cargo.toml', `Exporting ${buildSource.package}'s interface`, { network: false, dependencies });
 		const parsed: unknown = JSON.parse(printed);
 		return(parsed);
 	} finally {
 		await rm(out, { recursive: true, force: true });
 		await rm(dependencies, { recursive: true, force: true });
+		if (prepared !== undefined) {
+			await rm(prepared.dir, { recursive: true, force: true });
+		}
 	}
 }
 
@@ -580,13 +673,78 @@ export async function checkout(repository: string, commit: string, run: CommandR
 }
 
 /**
- * Collect `.scram` and `scram.toml` source files from a Scram contract directory.
+ * Collect `.scram` and `scram.toml` source files from a Scram contract directory,
+ * including root manifests and any relative `.scram` / `[dependencies]` imports.
  */
 async function scramSourceFiles(source: ContractSource, scramEntry: string): Promise<{ files: SourceFile[]; libraries: ContractLibrary[]; }> {
-	const root = resolve(source.dir);
-	const reader = new SourceReader(await realpath(root));
+	const root = await realpath(resolve(source.dir));
+	const reader = new SourceReader(root);
+	const byPath = new Map<string, SourceFile>();
+	const addFile = (file: SourceFile | null) => {
+		if (file !== null && !byPath.has(file.path)) {
+			byPath.set(file.path, file);
+		}
+	};
+	for (const rootManifest of ['scram.toml', 'scram.lock']) {
+		addFile(await reader.file(root, join(root, rootManifest)));
+	}
 	const entryDir = resolve(root, scramEntry, '..');
-	const files = await reader.package(root, entryDir);
+	if (isInside(root, entryDir)) {
+		for (const file of await reader.package(root, entryDir)) {
+			addFile(file);
+		}
+	}
+	// Follow relative `import "..."` paths and `scram.toml` path dependencies inside the repository.
+	const scanned = new Set<string>();
+	const queue = [...byPath.values()];
+	for (let current = queue.shift(); current !== undefined; current = queue.shift()) {
+		if (scanned.has(current.path)) {
+			continue;
+		}
+		scanned.add(current.path);
+		const baseDir = dirname(join(root, current.path));
+		if (current.path.endsWith('scram.toml')) {
+			const manifest = parseScramManifest(current.content);
+			const targets = [...(manifest.entry !== undefined ? [manifest.entry] : []), ...manifest.dependencies];
+			for (const relTarget of targets) {
+				const resolved = resolve(baseDir, relTarget);
+				const realTarget = await realpath(resolved).catch(() => null);
+				if (realTarget === null || !isInside(root, realTarget)) {
+					continue;
+				}
+				const statInfo = await lstat(realTarget).catch(() => null);
+				if (statInfo?.isDirectory() === true) {
+					for (const file of await reader.package(root, realTarget)) {
+						addFile(file);
+						queue.push(file);
+					}
+				} else if (statInfo?.isFile() === true) {
+					const file = await reader.file(root, realTarget);
+					addFile(file);
+					if (file !== null) {
+						queue.push(file);
+					}
+				}
+			}
+		} else if (current.path.endsWith('.scram')) {
+			const importRegex = /^\s*import\s+"([^"]+\.scram)"/gmu;
+			for (const match of current.content.matchAll(importRegex)) {
+				const relImport = match[1];
+				if (relImport === undefined) {
+					continue;
+				}
+				const realTarget = await realpath(resolve(baseDir, relImport)).catch(() => null);
+				if (realTarget !== null && isInside(root, realTarget)) {
+					const file = await reader.file(root, realTarget);
+					addFile(file);
+					if (file !== null) {
+						queue.push(file);
+					}
+				}
+			}
+		}
+	}
+	const files = [...byPath.values()].sort((a, b) => a.path.localeCompare(b.path));
 	return({ files, libraries: [] });
 }
 
@@ -605,9 +763,10 @@ export async function verifyContract(input: {
 	const scramEntry = await detectScramEntry(input.source);
 	const prepared = scramEntry === undefined ? undefined : await compileScramToCrate(input.source, scramEntry, run);
 	const buildSource = prepared?.source ?? input.source;
+	const buildOptions = prepared === undefined ? undefined : { locked: await hasCargoLock(buildSource) };
 	try {
-		const built = await verifiableBuild(buildSource, run);
-		const { packages, workspaceDir } = await localPackagesOf(buildSource, run);
+		const built = await verifiableBuild(buildSource, run, buildOptions);
+		const { packages, workspaceDir } = await localPackagesOf(buildSource, run, buildOptions);
 		let contractInterface: unknown = null;
 		try {
 			contractInterface = await exportInterface(buildSource, run);
@@ -622,7 +781,7 @@ export async function verifyContract(input: {
 			builtHash: built.sha256,
 			verified: built.sha256 === input.codeHash.toLowerCase(),
 			source: input.origin,
-			package: input.source.package,
+			package: buildSource.package,
 			manifestPath: scramEntry ?? manifestOf(input.source),
 			builder: built.builder,
 			interface: contractInterface,
