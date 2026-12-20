@@ -516,7 +516,19 @@ describe('Storage Server', function() {
 				name: 'rejects malformed signature',
 				signatureOverride: 'not-valid-base64!@#$',
 				expectedStatus: 401,
-				expectedError: 'invalid'
+				expectedError: 'pre-signed url signature verification failed'
+			},
+			{
+				name: 'rejects signature that is too short',
+				signatureOverride: Buffer.alloc(32, 7).toString('base64'),
+				expectedStatus: 401,
+				expectedError: 'pre-signed url signature verification failed'
+			},
+			{
+				name: 'rejects signature that is too long',
+				signatureOverride: Buffer.alloc(300, 7).toString('base64'),
+				expectedStatus: 401,
+				expectedError: 'pre-signed url signature verification failed'
 			},
 			{
 				name: 'rejects signature from wrong account',
