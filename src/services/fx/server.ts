@@ -275,6 +275,17 @@ export interface KeetaAnchorFXServerConfig extends KeetaAnchorMetadataServerConf
 		 * @returns true to accept the quote and proceed with the exchange, false to reject it
 		 */
 		validateQuote?: (quote: ValidateQuoteArguments) => Promise<boolean> | boolean;
+
+		/**
+		 * How long, in milliseconds, a quote may be used after the
+		 * server signed it. A quote older than this is refused when
+		 * the exchange is requested, and a queued exchange whose quote
+		 * has expired fails instead of being published.
+		 *
+		 * Defaults to, and may not exceed, the 5 minutes a quote
+		 * signature stays valid ({@link Signing.DEFAULT_MAX_SKEW_MS}).
+		 */
+		maxQuoteAgeMs?: number;
 	} & ({
 		performExchanges?: true;
 
@@ -414,6 +425,14 @@ async function claimQuote(replayGuard: KeetaAnchorReplayGuard, quoteSigner: Sign
 	}
 }
 
+/**
+ * When a signed quote stops being usable: the time the server signed it
+ * plus the configured maximum quote age.
+ */
+function getQuoteExpiry(quote: KeetaFXAnchorQuoteJSON, maxQuoteAgeMs: number): Date {
+	return(new Date(new Date(quote.signed.timestamp).valueOf() + maxQuoteAgeMs));
+}
+
 async function requestToAccounts(config: KeetaAnchorFXServerConfig, request: ConversionInputCanonicalJSON): Promise<{ signer: Signing.SignableAccount; account: KeetaNetAccount | KeetaNetStorageAccount | null; }> {
 	let account: KeetaNetAccount | KeetaNetStorageAccount | null;
 	// eslint-disable-next-line @typescript-eslint/no-deprecated
@@ -492,6 +511,12 @@ type KeetaFXAnchorQueueStage1Request = {
 	block: Parameters<typeof KeetaNet.UserClient['acceptSwapRequest']>[0]['block'];
 	request: ConversionInputCanonicalJSON;
 	expected: Extract<DeepRequired<NonNullable<Parameters<typeof KeetaNet.UserClient['acceptSwapRequest']>[0]['expected']>>, { receive: unknown; }> | null;
+	/**
+	 * When the quote this exchange was made from expires; the swap is
+	 * not published after this time. Absent for exchanges made without
+	 * a quote and for exchanges queued before this field existed.
+	 */
+	quoteExpiresAt?: Date;
 };
 type KeetaFXAnchorQueueStage1RequestJSON = {
 	/** Version of the request format */
@@ -504,6 +529,8 @@ type KeetaFXAnchorQueueStage1RequestJSON = {
 	request: ConversionInputCanonicalJSON;
 	/** Expected exchange details for verification */
 	expected: ToJSONSerializable<KeetaFXAnchorQueueStage1Request['expected']> | null;
+	/** ISO 8601 time the quote expires, if the exchange was made from a quote */
+	quoteExpiresAt?: string;
 };
 type KeetaFXAnchorQueueStage1Response = {
 	/**
@@ -548,6 +575,10 @@ function encodeKeetaFXAnchorQueueStage1Request(request: KeetaFXAnchorQueueStage1
 		expected: expected
 	};
 
+	if (request.quoteExpiresAt !== undefined) {
+		retval.quoteExpiresAt = request.quoteExpiresAt.toISOString();
+	}
+
 	return(retval);
 }
 
@@ -582,6 +613,15 @@ function decodeKeetaFXAnchorQueueStage1Request(request: JSONSerializable): Keeta
 		request: reqJSON.request,
 		expected: expected
 	};
+
+	if (reqJSON.quoteExpiresAt !== undefined) {
+		const quoteExpiresAt = new Date(reqJSON.quoteExpiresAt);
+		if (isNaN(quoteExpiresAt.valueOf())) {
+			throw(new Error(`Invalid quoteExpiresAt ${reqJSON.quoteExpiresAt} in KeetaFXAnchorQueueStage1Request`));
+		}
+
+		retval.quoteExpiresAt = quoteExpiresAt;
+	}
 
 	return(retval);
 }
@@ -822,6 +862,20 @@ class KeetaFXAnchorQueuePipelineStage1 extends KeetaAnchorQueueRunner<KeetaFXAnc
 				status: 'failed_permanently',
 				output: null,
 				error: `Block previous (${blockPreviousString}) is not the account head`
+			});
+		}
+
+		/*
+		 * Never publish a swap at the price of an expired quote. This
+		 * runs after the on-chain check, so a swap that was published
+		 * before the quote expired still completes.
+		 */
+		const quoteExpiresAt = entry.request.quoteExpiresAt;
+		if (quoteExpiresAt !== undefined && Date.now() > quoteExpiresAt.valueOf()) {
+			return({
+				status: 'failed_permanently',
+				output: null,
+				error: `Quote expired at ${quoteExpiresAt.toISOString()}`
 			});
 		}
 
@@ -1631,6 +1685,7 @@ export class KeetaNetFXAnchorHTTPServer extends BaseKeetaNetFXAnchorHTTPServer<K
 	readonly fx: KeetaAnchorFXServerConfig['fx'];
 	readonly pipeline: KeetaFXAnchorQueuePipeline;
 	readonly quoteConfiguration: Exclude<KeetaAnchorFXServerConfig['quoteConfiguration'], undefined>;
+	readonly maxQuoteAgeMs: number;
 
 	protected autoRun: boolean;
 	protected autoRunRunning = false;
@@ -1642,6 +1697,17 @@ export class KeetaNetFXAnchorHTTPServer extends BaseKeetaNetFXAnchorHTTPServer<K
 		this.fx = config.fx;
 		this.quoteSigner = config.quoteSigner;
 		this.quoteConfiguration = config.quoteConfiguration ?? { requiresQuote: true };
+
+		/*
+		 * A quote signature is only valid for DEFAULT_MAX_SKEW_MS, and a
+		 * spent quote is remembered for that long, so a quote can never
+		 * be used for longer than that
+		 */
+		const maxQuoteAgeMs = config.fx.maxQuoteAgeMs ?? Signing.DEFAULT_MAX_SKEW_MS;
+		if (!Number.isSafeInteger(maxQuoteAgeMs) || maxQuoteAgeMs <= 0 || maxQuoteAgeMs > Signing.DEFAULT_MAX_SKEW_MS) {
+			throw(new Error(`fx.maxQuoteAgeMs must be a whole number of milliseconds from 1 to ${Signing.DEFAULT_MAX_SKEW_MS}`));
+		}
+		this.maxQuoteAgeMs = maxQuoteAgeMs;
 
 		if (!this.canPerformExchanges) {
 			throw(new Error('FX configuration indicates exchanges cannot be performed, but KeetaNetFXAnchorHTTPServer requires exchange capability'));
@@ -1758,6 +1824,7 @@ export class KeetaNetFXAnchorHTTPServer extends BaseKeetaNetFXAnchorHTTPServer<K
 			let shouldValidateQuote;
 			let liquidityAccount;
 			let expectedConversion: KeetaFXAnchorQueueStage1Request['expected'];
+			let quoteExpiresAt: Date | undefined;
 			let isQuoteBasedExchange;
 			if ('quote' in request && 'estimate' in request && request.quote && request.estimate) {
 				throw(new Error('Request cannot contain both quote and estimate'));
@@ -1777,6 +1844,11 @@ export class KeetaNetFXAnchorHTTPServer extends BaseKeetaNetFXAnchorHTTPServer<K
 
 				if (!isValidQuote) {
 					throw(new Errors.QuoteValidationFailed());
+				}
+
+				quoteExpiresAt = getQuoteExpiry(quoteInput, instance.maxQuoteAgeMs);
+				if (Date.now() > quoteExpiresAt.valueOf()) {
+					throw(new Errors.QuoteValidationFailed('Quote has expired'));
 				}
 
 				liquidityAccount = quoteInput.account;
@@ -1864,12 +1936,17 @@ export class KeetaNetFXAnchorHTTPServer extends BaseKeetaNetFXAnchorHTTPServer<K
 			}
 
 			/* Enqueue the exchange request */
-			const exchangeID = await instance.pipeline.add({
+			const stage1Request: KeetaFXAnchorQueueStage1Request = {
 				account: liquidityAccountInstance,
 				block: block,
 				request: conversionInput,
 				expected: expectedConversion
-			});
+			};
+			if (quoteExpiresAt !== undefined) {
+				stage1Request.quoteExpiresAt = quoteExpiresAt;
+			}
+
+			const exchangeID = await instance.pipeline.add(stage1Request);
 
 			/*
 			 * Index the correlation id carried in the swap block's anchor
