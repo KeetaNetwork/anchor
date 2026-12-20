@@ -17,7 +17,8 @@ import { lstat, mkdtemp, readdir, readFile, realpath, rm, writeFile, mkdir } fro
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { Buffer } from '../../lib/utils/buffer.js';
-import { AGAVE_VERSION, BUILD_DOCKERFILE, BUILD_PLATFORM, BUILD_SOURCE_DIR, PLATFORM_TOOLS_VERSION, SCRAM_VERSION, buildImageTag } from './build-image.js';
+import type { ScramToolchainPin } from './build-image.js';
+import { AGAVE_VERSION, BUILD_PLATFORM, BUILD_SOURCE_DIR, PLATFORM_TOOLS_VERSION, SCRAM_DOWNLOAD_URL, SCRAM_GIT_COMMIT, SCRAM_GIT_REPOSITORY, SCRAM_SHA256, SCRAM_VERSION, buildDockerfile, buildImageTag, validateScramPin } from './build-image.js';
 
 /** Runs a command, as `child_process.spawn` would; replaceable for tests. */
 export type CommandRunner = (command: string, args: string[], options?: { cwd?: string; }) => Promise<{ code: number; stdout: string; stderr: string; }>;
@@ -46,13 +47,25 @@ export interface BuilderInfo {
 	platform: string;
 }
 
-export function builderInfo(): BuilderInfo {
+export function resolveScramPin(override?: Partial<ScramToolchainPin>): Partial<ScramToolchainPin> {
 	return({
-		image: buildImageTag(),
-		dockerfileSha256: createHash('sha256').update(BUILD_DOCKERFILE).digest('hex'),
+		version: override?.version ?? process.env['KEETA_SCRAM_VERSION'] ?? SCRAM_VERSION,
+		sha256: override?.sha256 ?? process.env['KEETA_SCRAM_SHA256'] ?? SCRAM_SHA256,
+		downloadUrl: override?.downloadUrl ?? process.env['KEETA_SCRAM_DOWNLOAD_URL'] ?? SCRAM_DOWNLOAD_URL,
+		gitRepository: override?.gitRepository ?? process.env['KEETA_SCRAM_GIT_REPOSITORY'] ?? SCRAM_GIT_REPOSITORY,
+		gitCommit: override?.gitCommit ?? process.env['KEETA_SCRAM_GIT_COMMIT'] ?? SCRAM_GIT_COMMIT
+	});
+}
+
+export function builderInfo(scramPin?: Partial<ScramToolchainPin>): BuilderInfo {
+	const resolved = resolveScramPin(scramPin);
+	const dockerfile = buildDockerfile(resolved);
+	return({
+		image: buildImageTag(dockerfile),
+		dockerfileSha256: createHash('sha256').update(dockerfile).digest('hex'),
 		agave: AGAVE_VERSION,
 		platformTools: PLATFORM_TOOLS_VERSION,
-		scram: SCRAM_VERSION,
+		scram: resolved.version ?? SCRAM_VERSION,
 		platform: BUILD_PLATFORM
 	});
 }
@@ -74,14 +87,19 @@ async function check(run: CommandRunner, command: string, args: string[], what: 
 }
 
 /** Build the image unless it is there already. Returns its tag. */
-export async function ensureBuildImage(run: CommandRunner = runCommand): Promise<string> {
-	const tag = buildImageTag();
+export async function ensureBuildImage(run: CommandRunner = runCommand, options?: { scramPin?: Partial<ScramToolchainPin> | undefined; requireScramCompiler?: boolean | undefined; }): Promise<string> {
+	const resolvedPin = resolveScramPin(options?.scramPin);
+	if (options?.requireScramCompiler === true || options?.scramPin !== undefined) {
+		validateScramPin(resolvedPin);
+	}
+	const dockerfile = buildDockerfile(resolvedPin);
+	const tag = buildImageTag(dockerfile);
 	if ((await run('docker', ['image', 'inspect', tag])).code === 0) {
 		return(tag);
 	}
 	const context = await mkdtemp(join(tmpdir(), 'keeta-contract-image-'));
 	try {
-		await writeFile(join(context, 'Dockerfile'), BUILD_DOCKERFILE);
+		await writeFile(join(context, 'Dockerfile'), dockerfile);
 		await check(run, 'docker', ['build', '--platform', BUILD_PLATFORM, '-t', tag, context], 'Building the build image');
 	} finally {
 		await rm(context, { recursive: true, force: true });
@@ -119,6 +137,10 @@ interface StepOptions {
 	network: boolean;
 	/** A host directory for cargo's downloads, so a step that fetches them leaves them for the next */
 	dependencies?: string | undefined;
+	/** Scram compiler pin for Stage 2 image validation */
+	scramPin?: Partial<ScramToolchainPin> | undefined;
+	/** Whether Scram toolchain pin validation is mandatory for this step */
+	requireScramCompiler?: boolean | undefined;
 }
 
 /**
@@ -140,7 +162,7 @@ function stepUser(): string {
  * its resources limited.
  */
 async function inImage(run: CommandRunner, source: ContractSource, out: string, script: string, what: string, options: StepOptions): Promise<string> {
-	const image = await ensureBuildImage(run);
+	const image = await ensureBuildImage(run, { scramPin: options.scramPin, requireScramCompiler: options.requireScramCompiler });
 	const dependencyMounts = options.dependencies === undefined ? [] : CARGO_DEPENDENCY_DIRS.map((dir) => ['-v', `${join(resolve(options.dependencies ?? ''), dir.split('/').pop() ?? '')}:${dir}`]).flat();
 	/*
 	 * Copied entry by entry, not as ".", which would have tar set the mode
@@ -230,19 +252,25 @@ export interface LocalPackage {
  * dependencies, such as the contract SDK. These are what a verification
  * shows as the source; registry crates are pinned by the lock file instead.
  */
-export async function localPackagesOf(source: ContractSource, run: CommandRunner = runCommand, options?: { locked?: boolean; }): Promise<{ packages: LocalPackage[]; workspaceDir: string | undefined; }> {
+export async function localPackagesOf(source: ContractSource, run: CommandRunner = runCommand, options?: { locked?: boolean | undefined; scramPin?: Partial<ScramToolchainPin> | undefined; }): Promise<{ packages: LocalPackage[]; workspaceDir: string | undefined; }> {
 	if (!PACKAGE_NAME.test(source.package)) {
 		throw(new Error(`Not a package name: ${source.package}`));
 	}
 	const scramEntry = await detectScramEntry(source);
-	const prepared = scramEntry === undefined ? undefined : await compileScramToCrate(source, scramEntry, run);
+	if (scramEntry !== undefined && options?.locked === false) {
+		throw(new Error('Scram Stage 2 builds require --locked dependency resolution'));
+	}
+	const prepared = scramEntry === undefined ? undefined : await compileScramToCrate(source, scramEntry, run, { scramPin: options?.scramPin });
 	const buildSource = prepared?.source ?? source;
-	const useLocked = options?.locked ?? (scramEntry === undefined && (await hasCargoLock(buildSource)));
+	const useLocked = scramEntry !== undefined || (options?.locked ?? (await hasCargoLock(buildSource)));
+	if (useLocked && !(await hasCargoLock(buildSource))) {
+		throw(new Error(`Missing required Cargo.lock for locked build of ${buildSource.package}`));
+	}
 	const lockFlag = useLocked ? ' --locked' : '';
 	const out = await mkdtemp(join(tmpdir(), 'keeta-contract-metadata-'));
 	try {
 		// Resolving downloads the dependencies' manifests, and runs none of their code.
-		const metadata: unknown = JSON.parse(await inImage(run, buildSource, out, `cargo metadata --format-version 1${lockFlag} --manifest-path ${shellQuote(manifestOf(buildSource))}`, 'Reading the source\'s dependencies', { network: true }));
+		const metadata: unknown = JSON.parse(await inImage(run, buildSource, out, `cargo metadata --format-version 1${lockFlag} --manifest-path ${shellQuote(manifestOf(buildSource))}`, 'Reading the source\'s dependencies', { network: true, scramPin: options?.scramPin }));
 		const field = (value: unknown, name: string): unknown => (typeof value === 'object' && value !== null ? Reflect.get(value, name) : undefined);
 		const packagesField = field(metadata, 'packages');
 		const packages: unknown[] = Array.isArray(packagesField) ? packagesField : [];
@@ -313,37 +341,453 @@ async function hasCargoLock(source: ContractSource): Promise<boolean> {
 	return((await lstat(join(manifestDir, 'Cargo.lock')).catch(() => null))?.isFile() === true);
 }
 
-/** Parse `[package]` `entry` and `name` from a `scram.toml` manifest when present. */
+type TomlValue = string | number | boolean | TomlValue[] | Map<string, unknown>;
+
+function isTomlMap(value: unknown): value is Map<string, unknown> {
+	return(value instanceof Map);
+}
+
+class TomlParser {
+	readonly #src: string;
+	#pos = 0;
+
+	constructor(src: string) {
+		this.#src = src;
+	}
+
+	parseDocument(): Map<string, unknown> {
+		const root = new Map<string, unknown>();
+		let current = root;
+		while (this.#pos < this.#src.length) {
+			this.#skipWsAndComments(true);
+			if (this.#pos >= this.#src.length) {
+				break;
+			}
+			const ch = this.#src[this.#pos];
+			if (ch === '[') {
+				if (this.#src[this.#pos + 1] === '[') {
+					throw(new Error('Invalid scram.toml: array-of-tables [[...]] is unsupported'));
+				}
+				this.#pos += 1;
+				const path = this.#parseKeyPath();
+				this.#skipHorizontalWs();
+				if (this.#src[this.#pos] !== ']') {
+					throw(new Error('Invalid scram.toml: unclosed table header'));
+				}
+				this.#pos += 1;
+				this.#expectLineEnd();
+				current = this.#ensureTable(root, path);
+			} else {
+				const path = this.#parseKeyPath();
+				this.#skipHorizontalWs();
+				if (this.#src[this.#pos] !== '=') {
+					throw(new Error(`Invalid scram.toml: expected '=' after key '${path.join('.')}'`));
+				}
+				this.#pos += 1;
+				this.#skipHorizontalWs();
+				const value = this.#parseValue();
+				this.#expectLineEnd();
+				this.#assignPath(current, path, value);
+			}
+		}
+		return(root);
+	}
+
+	#skipHorizontalWs(): void {
+		while (this.#pos < this.#src.length) {
+			const ch = this.#src[this.#pos];
+			if (ch === ' ' || ch === '\t') {
+				this.#pos += 1;
+			} else {
+				break;
+			}
+		}
+	}
+
+	#skipWsAndComments(allowNewlines: boolean): void {
+		while (this.#pos < this.#src.length) {
+			const ch = this.#src[this.#pos];
+			if (ch === ' ' || ch === '\t' || (allowNewlines && (ch === '\n' || ch === '\r'))) {
+				this.#pos += 1;
+			} else if (ch === '#') {
+				while (this.#pos < this.#src.length && this.#src[this.#pos] !== '\n') {
+					this.#pos += 1;
+				}
+			} else {
+				break;
+			}
+		}
+	}
+
+	#expectLineEnd(): void {
+		this.#skipHorizontalWs();
+		if (this.#src[this.#pos] === '#') {
+			while (this.#pos < this.#src.length && this.#src[this.#pos] !== '\n') {
+				this.#pos += 1;
+			}
+		}
+		if (this.#pos >= this.#src.length) {
+			return;
+		}
+		if (this.#src[this.#pos] === '\r') {
+			this.#pos += 1;
+		}
+		if (this.#src[this.#pos] === '\n') {
+			this.#pos += 1;
+			return;
+		}
+		throw(new Error(`Invalid scram.toml: unexpected trailing token near '${this.#src.slice(this.#pos, this.#pos + 24)}'`));
+	}
+
+	#parseKeyPath(): string[] {
+		const segments: string[] = [];
+		for (;;) {
+			this.#skipHorizontalWs();
+			segments.push(this.#parseSingleKey());
+			this.#skipHorizontalWs();
+			if (this.#src[this.#pos] === '.') {
+				this.#pos += 1;
+			} else {
+				break;
+			}
+		}
+		return(segments);
+	}
+
+	#parseSingleKey(): string {
+		const ch = this.#src[this.#pos];
+		if (ch === '"') {
+			return(this.#parseBasicString());
+		}
+		if (ch === '\'') {
+			return(this.#parseLiteralString());
+		}
+		const start = this.#pos;
+		while (this.#pos < this.#src.length && /[A-Za-z0-9_-]/u.test(this.#src[this.#pos] ?? '')) {
+			this.#pos += 1;
+		}
+		if (this.#pos === start) {
+			throw(new Error(`Invalid scram.toml: expected key near '${this.#src.slice(this.#pos, this.#pos + 24)}'`));
+		}
+		return(this.#src.slice(start, this.#pos));
+	}
+
+	#parseValue(): TomlValue {
+		const ch = this.#src[this.#pos];
+		if (ch === '"') {
+			if (this.#src.startsWith('"""', this.#pos)) {
+				return(this.#parseMultilineBasicString());
+			}
+			return(this.#parseBasicString());
+		}
+		if (ch === '\'') {
+			if (this.#src.startsWith('\'\'\'', this.#pos)) {
+				return(this.#parseMultilineLiteralString());
+			}
+			return(this.#parseLiteralString());
+		}
+		if (ch === '[') {
+			return(this.#parseArray());
+		}
+		if (ch === '{') {
+			return(this.#parseInlineTable());
+		}
+		if (this.#src.startsWith('true', this.#pos) && !this.#isBareIdentChar(this.#src[this.#pos + 4])) {
+			this.#pos += 4;
+			return(true);
+		}
+		if (this.#src.startsWith('false', this.#pos) && !this.#isBareIdentChar(this.#src[this.#pos + 5])) {
+			this.#pos += 5;
+			return(false);
+		}
+		const numMatch = /^[+-]?(?:0x[0-9a-fA-F_]+|0o[0-7_]+|0b[01_]+|[0-9][0-9_]*(?:\.[0-9_]+)?(?:[eE][+-]?[0-9_]+)?)/u.exec(this.#src.slice(this.#pos));
+		if (numMatch?.[0] !== undefined) {
+			this.#pos += numMatch[0].length;
+			const normalized = numMatch[0].replace(/_/gu, '');
+			const parsed = Number(normalized);
+			if (Number.isNaN(parsed)) {
+				throw(new Error(`Invalid scram.toml: invalid number '${numMatch[0]}'`));
+			}
+			return(parsed);
+		}
+		throw(new Error(`Invalid scram.toml: unexpected value near '${this.#src.slice(this.#pos, this.#pos + 24)}'`));
+	}
+
+	#isBareIdentChar(ch: string | undefined): boolean {
+		return(ch !== undefined && /[A-Za-z0-9_-]/u.test(ch));
+	}
+
+	#parseBasicString(): string {
+		this.#pos += 1;
+		let out = '';
+		while (this.#pos < this.#src.length) {
+			const ch = this.#src[this.#pos];
+			if (ch === '"') {
+				this.#pos += 1;
+				return(out);
+			}
+			if (ch === '\n' || ch === '\r') {
+				throw(new Error('Invalid scram.toml: unclosed basic string'));
+			}
+			if (ch === '\\') {
+				this.#pos += 1;
+				out += this.#parseEscape();
+			} else {
+				out += ch ?? '';
+				this.#pos += 1;
+			}
+		}
+		throw(new Error('Invalid scram.toml: unclosed basic string'));
+	}
+
+	#parseMultilineBasicString(): string {
+		this.#pos += 3;
+		if (this.#src[this.#pos] === '\r' && this.#src[this.#pos + 1] === '\n') {
+			this.#pos += 2;
+		} else if (this.#src[this.#pos] === '\n') {
+			this.#pos += 1;
+		}
+		let out = '';
+		while (this.#pos < this.#src.length) {
+			if (this.#src.startsWith('"""', this.#pos)) {
+				this.#pos += 3;
+				return(out);
+			}
+			const ch = this.#src[this.#pos];
+			if (ch === '\\') {
+				let lookahead = this.#pos + 1;
+				while (lookahead < this.#src.length && (this.#src[lookahead] === ' ' || this.#src[lookahead] === '\t')) {
+					lookahead += 1;
+				}
+				if (this.#src[lookahead] === '\r' && this.#src[lookahead + 1] === '\n') {
+					lookahead += 2;
+					while (lookahead < this.#src.length && (this.#src[lookahead] === ' ' || this.#src[lookahead] === '\t' || this.#src[lookahead] === '\r' || this.#src[lookahead] === '\n')) {
+						lookahead += 1;
+					}
+					this.#pos = lookahead;
+					continue;
+				}
+				if (this.#src[lookahead] === '\n') {
+					lookahead += 1;
+					while (lookahead < this.#src.length && (this.#src[lookahead] === ' ' || this.#src[lookahead] === '\t' || this.#src[lookahead] === '\r' || this.#src[lookahead] === '\n')) {
+						lookahead += 1;
+					}
+					this.#pos = lookahead;
+					continue;
+				}
+				this.#pos += 1;
+				out += this.#parseEscape();
+			} else {
+				out += ch ?? '';
+				this.#pos += 1;
+			}
+		}
+		throw(new Error('Invalid scram.toml: unclosed multiline basic string'));
+	}
+
+	#parseLiteralString(): string {
+		this.#pos += 1;
+		const start = this.#pos;
+		while (this.#pos < this.#src.length) {
+			const ch = this.#src[this.#pos];
+			if (ch === '\'') {
+				const value = this.#src.slice(start, this.#pos);
+				this.#pos += 1;
+				return(value);
+			}
+			if (ch === '\n' || ch === '\r') {
+				throw(new Error('Invalid scram.toml: unclosed literal string'));
+			}
+			this.#pos += 1;
+		}
+		throw(new Error('Invalid scram.toml: unclosed literal string'));
+	}
+
+	#parseMultilineLiteralString(): string {
+		this.#pos += 3;
+		if (this.#src[this.#pos] === '\r' && this.#src[this.#pos + 1] === '\n') {
+			this.#pos += 2;
+		} else if (this.#src[this.#pos] === '\n') {
+			this.#pos += 1;
+		}
+		const closeIdx = this.#src.indexOf('\'\'\'', this.#pos);
+		if (closeIdx < 0) {
+			throw(new Error('Invalid scram.toml: unclosed multiline literal string'));
+		}
+		const value = this.#src.slice(this.#pos, closeIdx);
+		this.#pos = closeIdx + 3;
+		return(value);
+	}
+
+	#parseEscape(): string {
+		const esc = this.#src[this.#pos];
+		this.#pos += 1;
+		switch (esc) {
+			case 'b': return('\b');
+			case 't': return('\t');
+			case 'n': return('\n');
+			case 'f': return('\f');
+			case 'r': return('\r');
+			case '"': return('"');
+			case '\\': return('\\');
+			case 'u':
+			case 'U': {
+				const len = esc === 'u' ? 4 : 8;
+				const hex = this.#src.slice(this.#pos, this.#pos + len);
+				if (!new RegExp(`^[0-9a-fA-F]{${len}}$`, 'u').test(hex)) {
+					throw(new Error(`Invalid scram.toml: bad unicode escape \\${esc}${hex}`));
+				}
+				this.#pos += len;
+				return(String.fromCodePoint(Number.parseInt(hex, 16)));
+			}
+			default:
+				throw(new Error(`Invalid scram.toml: unknown escape sequence \\${esc ?? ''}`));
+		}
+	}
+
+	#parseArray(): TomlValue[] {
+		this.#pos += 1;
+		const items: TomlValue[] = [];
+		for (;;) {
+			this.#skipWsAndComments(true);
+			if (this.#src[this.#pos] === ']') {
+				this.#pos += 1;
+				return(items);
+			}
+			items.push(this.#parseValue());
+			this.#skipWsAndComments(true);
+			if (this.#src[this.#pos] === ',') {
+				this.#pos += 1;
+			} else if (this.#src[this.#pos] === ']') {
+				this.#pos += 1;
+				return(items);
+			} else {
+				throw(new Error('Invalid scram.toml: expected \',\' or \']\' in array'));
+			}
+		}
+	}
+
+	#parseInlineTable(): Map<string, unknown> {
+		this.#pos += 1;
+		const table = new Map<string, unknown>();
+		for (;;) {
+			this.#skipHorizontalWs();
+			if (this.#src[this.#pos] === '}') {
+				this.#pos += 1;
+				return(table);
+			}
+			const path = this.#parseKeyPath();
+			this.#skipHorizontalWs();
+			if (this.#src[this.#pos] !== '=') {
+				throw(new Error(`Invalid scram.toml: expected '=' inside inline table key '${path.join('.')}'`));
+			}
+			this.#pos += 1;
+			this.#skipHorizontalWs();
+			const value = this.#parseValue();
+			this.#assignPath(table, path, value);
+			this.#skipHorizontalWs();
+			if (this.#src[this.#pos] === ',') {
+				this.#pos += 1;
+			} else if (this.#src[this.#pos] === '}') {
+				this.#pos += 1;
+				return(table);
+			} else {
+				throw(new Error('Invalid scram.toml: expected \',\' or \'}\' in inline table'));
+			}
+		}
+	}
+
+	#ensureTable(root: Map<string, unknown>, path: string[]): Map<string, unknown> {
+		let cur = root;
+		for (const seg of path) {
+			const existing = cur.get(seg);
+			if (existing === undefined) {
+				const child = new Map<string, unknown>();
+				cur.set(seg, child);
+				cur = child;
+			} else if (isTomlMap(existing)) {
+				cur = existing;
+			} else {
+				throw(new Error(`Invalid scram.toml: key '${seg}' conflicts with existing non-table value`));
+			}
+		}
+		return(cur);
+	}
+
+	#assignPath(target: Map<string, unknown>, path: string[], value: TomlValue): void {
+		let cur = target;
+		for (let i = 0; i < path.length - 1; i += 1) {
+			const seg = path[i] ?? '';
+			const existing = cur.get(seg);
+			if (existing === undefined) {
+				const child = new Map<string, unknown>();
+				cur.set(seg, child);
+				cur = child;
+			} else if (isTomlMap(existing)) {
+				cur = existing;
+			} else {
+				throw(new Error(`Invalid scram.toml: dotted key '${path.join('.')}' conflicts with existing value`));
+			}
+		}
+		const leaf = path[path.length - 1] ?? '';
+		if (cur.has(leaf)) {
+			throw(new Error(`Invalid scram.toml: duplicate key '${path.join('.')}'`));
+		}
+		cur.set(leaf, value);
+	}
+}
+
+/** Parse `[package]` `entry`/`name` and `[dependencies]` path targets from `scram.toml` with strict TOML 1.0 syntax. */
 export function parseScramManifest(toml: string): { entry?: string; name?: string; dependencies: string[]; } {
-	let section = '';
+	const doc = new TomlParser(toml).parseDocument();
 	let entry: string | undefined;
 	let name: string | undefined;
 	const dependencies: string[] = [];
-	for (const rawLine of toml.split(/\r?\n/u)) {
-		const line = rawLine.replace(/#.*$/u, '').trim();
-		if (line === '') {
-			continue;
+
+	const pkgRaw = doc.get('package');
+	if (pkgRaw !== undefined) {
+		if (!isTomlMap(pkgRaw)) {
+			throw(new Error('Invalid scram.toml: [package] must be a table'));
 		}
-		const secMatch = /^\[([^\]]+)\]$/u.exec(line);
-		if (secMatch?.[1] !== undefined) {
-			section = secMatch[1].trim();
-			continue;
-		}
-		const kvMatch = /^([A-Za-z0-9_-]+)\s*=\s*"([^"]*)"/u.exec(line);
-		if (kvMatch?.[1] === undefined || kvMatch[2] === undefined) {
-			continue;
-		}
-		const [, key, value] = kvMatch;
-		if (section === 'package') {
-			if (key === 'entry' && value !== '') {
-				entry = value;
-			} else if (key === 'name' && value !== '') {
-				name = value;
+		const rawEntry = pkgRaw.get('entry');
+		if (rawEntry !== undefined) {
+			if (typeof rawEntry !== 'string' || rawEntry.trim() === '') {
+				throw(new Error('Invalid scram.toml: package.entry must be a non-empty string'));
 			}
-		} else if (section === 'dependencies' && value !== '') {
-			dependencies.push(value);
+			entry = rawEntry;
+		}
+		const rawName = pkgRaw.get('name');
+		if (rawName !== undefined) {
+			if (typeof rawName !== 'string' || rawName.trim() === '') {
+				throw(new Error('Invalid scram.toml: package.name must be a non-empty string'));
+			}
+			name = rawName;
 		}
 	}
+
+	const depsRaw = doc.get('dependencies');
+	if (depsRaw !== undefined) {
+		if (!isTomlMap(depsRaw)) {
+			throw(new Error('Invalid scram.toml: [dependencies] must be a table'));
+		}
+		for (const [depName, depSpec] of depsRaw.entries()) {
+			if (typeof depSpec === 'string') {
+				if (depSpec.trim() === '') {
+					throw(new Error(`Invalid scram.toml: dependencies.${depName} path must not be empty`));
+				}
+				dependencies.push(depSpec);
+			} else if (isTomlMap(depSpec)) {
+				const depPath = depSpec.get('path');
+				if (typeof depPath !== 'string' || depPath.trim() === '') {
+					throw(new Error(`Invalid scram.toml: dependencies.${depName}.path must be a non-empty string`));
+				}
+				dependencies.push(depPath);
+			} else {
+				throw(new Error(`Invalid scram.toml: unsupported dependency specification for '${depName}'`));
+			}
+		}
+	}
+
 	return({
 		...(entry !== undefined ? { entry } : {}),
 		...(name !== undefined ? { name } : {}),
@@ -398,12 +842,17 @@ export async function detectScramEntry(source: ContractSource): Promise<string |
 }
 
 /** Compile a `.scram` / `scram.toml` source into a deterministic sBPF Rust crate offline inside the build image. */
-async function compileScramToCrate(source: ContractSource, scramEntry: string, run: CommandRunner): Promise<{ dir: string; source: ContractSource; }> {
+async function compileScramToCrate(source: ContractSource, scramEntry: string, run: CommandRunner, options?: { scramPin?: Partial<ScramToolchainPin> | undefined; }): Promise<{ dir: string; source: ContractSource; }> {
+	validateScramPin(resolveScramPin(options?.scramPin));
 	const target = await resolveScramBuildTarget(source, scramEntry);
 	const crateDir = await mkdtemp(join(tmpdir(), 'keeta-scram-crate-'));
 	try {
-		await inImage(run, source, crateDir, `scram build ${shellQuote(target.entry)} --target keeta-sbpf --package-name ${shellQuote(target.packageName)} -o /out`, `Compiling Scram contract ${target.packageName}`, { network: false });
-		return({ dir: crateDir, source: { dir: crateDir, manifestPath: 'Cargo.toml', package: target.packageName }});
+		await inImage(run, source, crateDir, `scram build ${shellQuote(target.entry)} --target keeta-sbpf --package-name ${shellQuote(target.packageName)} -o /out`, `Compiling Scram contract ${target.packageName}`, { network: false, scramPin: options?.scramPin, requireScramCompiler: true });
+		const crateSource: ContractSource = { dir: crateDir, manifestPath: 'Cargo.toml', package: target.packageName };
+		if (!(await hasCargoLock(crateSource))) {
+			throw(new Error(`Scram Stage 2 build for ${target.packageName} did not produce required Cargo.lock`));
+		}
+		return({ dir: crateDir, source: crateSource });
 	} catch (error) {
 		await rm(crateDir, { recursive: true, force: true });
 		throw(error);
@@ -411,14 +860,20 @@ async function compileScramToCrate(source: ContractSource, scramEntry: string, r
 }
 
 /** Build `source.package` in the build image: the program, and its SHA-256. */
-export async function verifiableBuild(source: ContractSource, run: CommandRunner = runCommand, options?: { locked?: boolean; }): Promise<{ program: Buffer; sha256: string; builder: BuilderInfo; }> {
+export async function verifiableBuild(source: ContractSource, run: CommandRunner = runCommand, options?: { locked?: boolean | undefined; scramPin?: Partial<ScramToolchainPin> | undefined; }): Promise<{ program: Buffer; sha256: string; builder: BuilderInfo; }> {
 	if (!PACKAGE_NAME.test(source.package)) {
 		throw(new Error(`Not a package name: ${source.package}`));
 	}
 	const scramEntry = await detectScramEntry(source);
-	const prepared = scramEntry === undefined ? undefined : await compileScramToCrate(source, scramEntry, run);
+	if (scramEntry !== undefined && options?.locked === false) {
+		throw(new Error('Scram Stage 2 builds require --locked dependency resolution'));
+	}
+	const prepared = scramEntry === undefined ? undefined : await compileScramToCrate(source, scramEntry, run, { scramPin: options?.scramPin });
 	const buildSource = prepared?.source ?? source;
-	const useLocked = options?.locked ?? (scramEntry === undefined && (await hasCargoLock(buildSource)));
+	const useLocked = scramEntry !== undefined || (options?.locked ?? (await hasCargoLock(buildSource)));
+	if (useLocked && !(await hasCargoLock(buildSource))) {
+		throw(new Error(`Missing required Cargo.lock for locked build of ${buildSource.package}`));
+	}
 	const fetchFlags = useLocked ? '--locked ' : '';
 	const sbfTailFlags = useLocked ? '--locked --offline' : '--offline';
 	try {
@@ -427,16 +882,16 @@ export async function verifiableBuild(source: ContractSource, run: CommandRunner
 		const out = await mkdtemp(join(tmpdir(), 'keeta-contract-build-'));
 		const dependencies = await dependencyDir();
 		try {
-			await inImage(run, buildSource, out, `cargo fetch ${fetchFlags}--manifest-path ${shellQuote(packageManifest)}`, `Fetching ${buildSource.package}'s dependencies`, { network: true, dependencies });
+			await inImage(run, buildSource, out, `cargo fetch ${fetchFlags}--manifest-path ${shellQuote(packageManifest)}`, `Fetching ${buildSource.package}'s dependencies`, { network: true, dependencies, scramPin: options?.scramPin });
 			// The build runs the source's build scripts and macros: offline, with what was fetched.
-			await inImage(run, buildSource, out, `cargo-build-sbf --arch v3 --tools-version ${PLATFORM_TOOLS_VERSION} --manifest-path ${shellQuote(packageManifest)} --sbf-out-dir /out -- ${sbfTailFlags}`, `Building ${buildSource.package}`, { network: false, dependencies });
+			await inImage(run, buildSource, out, `cargo-build-sbf --arch v3 --tools-version ${PLATFORM_TOOLS_VERSION} --manifest-path ${shellQuote(packageManifest)} --sbf-out-dir /out -- ${sbfTailFlags}`, `Building ${buildSource.package}`, { network: false, dependencies, scramPin: options?.scramPin });
 			const path = join(out, `${buildSource.package.replace(/-/gu, '_')}.so`);
 			// The build wrote it, so it is not trusted: a link would read a file of this machine's instead.
 			if ((await lstat(path).catch(() => null))?.isFile() !== true) {
 				throw(new Error(`The build of ${buildSource.package} made no program`));
 			}
 			const program = await readFile(path);
-			return({ program, sha256: createHash('sha256').update(program).digest('hex'), builder: builderInfo() });
+			return({ program, sha256: createHash('sha256').update(program).digest('hex'), builder: builderInfo(options?.scramPin) });
 		} finally {
 			await rm(out, { recursive: true, force: true });
 			await rm(dependencies, { recursive: true, force: true });
@@ -469,12 +924,12 @@ export function interfaceExporter(packageDir: string, crateName: string): { mani
 }
 
 /** The contract's interface (JSON), exported in the build image from `source`. */
-export async function exportInterface(source: ContractSource, run: CommandRunner = runCommand): Promise<unknown> {
+export async function exportInterface(source: ContractSource, run: CommandRunner = runCommand, options?: { scramPin?: Partial<ScramToolchainPin> | undefined; }): Promise<unknown> {
 	if (!PACKAGE_NAME.test(source.package)) {
 		throw(new Error(`Not a package name: ${source.package}`));
 	}
 	const scramEntry = await detectScramEntry(source);
-	const prepared = scramEntry === undefined ? undefined : await compileScramToCrate(source, scramEntry, run);
+	const prepared = scramEntry === undefined ? undefined : await compileScramToCrate(source, scramEntry, run, { scramPin: options?.scramPin });
 	const buildSource = prepared?.source ?? source;
 	const out = await mkdtemp(join(tmpdir(), 'keeta-contract-interface-'));
 	const dependencies = await dependencyDir();
@@ -484,8 +939,8 @@ export async function exportInterface(source: ContractSource, run: CommandRunner
 		await mkdir(join(out, 'src'));
 		await writeFile(join(out, 'src', 'main.rs'), exporter.main);
 		// Fetch, keeping the lock file it resolves; then build and run the exporter, which runs the source's code, offline.
-		await inImage(run, buildSource, out, 'cp -a /out /tmp/export && cargo fetch --manifest-path /tmp/export/Cargo.toml && cp /tmp/export/Cargo.lock /out/Cargo.lock', `Fetching ${buildSource.package}'s interface exporter`, { network: true, dependencies });
-		const printed = await inImage(run, buildSource, out, 'cp -a /out /tmp/export && cargo run --quiet --offline --locked --manifest-path /tmp/export/Cargo.toml', `Exporting ${buildSource.package}'s interface`, { network: false, dependencies });
+		await inImage(run, buildSource, out, 'cp -a /out /tmp/export && cargo fetch --manifest-path /tmp/export/Cargo.toml && cp /tmp/export/Cargo.lock /out/Cargo.lock', `Fetching ${buildSource.package}'s interface exporter`, { network: true, dependencies, scramPin: options?.scramPin });
+		const printed = await inImage(run, buildSource, out, 'cp -a /out /tmp/export && cargo run --quiet --offline --locked --manifest-path /tmp/export/Cargo.toml', `Exporting ${buildSource.package}'s interface`, { network: false, dependencies, scramPin: options?.scramPin });
 		const parsed: unknown = JSON.parse(printed);
 		return(parsed);
 	} finally {
@@ -758,18 +1213,21 @@ export async function verifyContract(input: {
 	source: ContractSource;
 	origin: ContractVerification['source'];
 	run?: CommandRunner;
+	scramPin?: Partial<ScramToolchainPin> | undefined;
 }): Promise<ContractVerification> {
 	const run = input.run ?? runCommand;
 	const scramEntry = await detectScramEntry(input.source);
-	const prepared = scramEntry === undefined ? undefined : await compileScramToCrate(input.source, scramEntry, run);
+	const prepared = scramEntry === undefined ? undefined : await compileScramToCrate(input.source, scramEntry, run, { scramPin: input.scramPin });
 	const buildSource = prepared?.source ?? input.source;
-	const buildOptions = prepared === undefined ? undefined : { locked: await hasCargoLock(buildSource) };
+	const buildOptions = prepared === undefined
+		? undefined
+		: { locked: true, ...(input.scramPin !== undefined ? { scramPin: input.scramPin } : {}) };
 	try {
 		const built = await verifiableBuild(buildSource, run, buildOptions);
 		const { packages, workspaceDir } = await localPackagesOf(buildSource, run, buildOptions);
 		let contractInterface: unknown = null;
 		try {
-			contractInterface = await exportInterface(buildSource, run);
+			contractInterface = await exportInterface(buildSource, run, input.scramPin !== undefined ? { scramPin: input.scramPin } : undefined);
 		} catch {
 			/* A contract need not describe its interface */
 		}

@@ -33,6 +33,7 @@ import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import { mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
 import { rm } from 'node:fs/promises';
+import type { ScramToolchainPin } from './build-image.js';
 import type { CommandRunner, ContractLibrary, ContractVerification } from './verify.js';
 import { checkout, runCommand, verifyContract } from './verify.js';
 import { Buffer } from '../../lib/utils/buffer.js';
@@ -50,6 +51,7 @@ export interface ContractVerifierConfig {
 	 * name a commit anyone can fetch).
 	 */
 	allowLocalSources?: boolean;
+	scramPin?: Partial<ScramToolchainPin> | undefined;
 	run?: CommandRunner;
 	log?: (message: string) => void;
 }
@@ -252,7 +254,8 @@ export class ContractVerifier {
 					codeHash,
 					source: { dir, package: request.package, manifestPath: request.manifestPath },
 					origin: local ? { local: request.repository } : { repository: request.repository, commit: request.commit ?? '' },
-					run: this.#run
+					run: this.#run,
+					...(this.#config.scramPin !== undefined ? { scramPin: this.#config.scramPin } : {})
 				});
 				const kept = await this.#storeLibraries(verification);
 				const stored = await this.#stored(request.contract);
