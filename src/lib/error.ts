@@ -450,7 +450,7 @@ export class KeetaAnchorCertificateRequiredError extends KeetaAnchorUserError im
 			return('No certificate has been published for the signing account');
 		}
 
-		return('Published certificates do not chain to an accepted issuer');
+		return('No currently valid published certificate chains to an accepted issuer');
 	}
 
 	static override isInstance(input: unknown): input is KeetaAnchorCertificateRequiredError {
