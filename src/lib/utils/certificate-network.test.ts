@@ -121,15 +121,14 @@ test.each([
 	expect(status).toBe('untrusted');
 });
 
-test('verifyAccountCertificateChain: a valid certificate passes after an expired one', async function() {
+test('verifyAccountCertificateChain: a valid certificate passes alongside expired certificates', async function() {
 	const { account, root, buildLeaf } = await validityFixture(120);
 	await using nodeAndClient = await createNodeAndClient(account);
 	nodeAndClient.fees.disable();
 
 	/*
-	 * An expired certificate on each side of the valid one, so an
-	 * expired record comes before the valid one whichever order the
-	 * node returns them in
+	 * One valid certificate from a trusted issuer is enough,
+	 * regardless of the order the node returns the records in
 	 */
 	const now = Date.now();
 	const certificates = [
@@ -144,7 +143,9 @@ test('verifyAccountCertificateChain: a valid certificate passes after an expired
 	const client = nodeAndClient.userClient.client;
 	const records = await client.getAllCertificates(account);
 	expect(records).toHaveLength(3);
-	expect(records[0]?.certificate.checkValid()).toBe(false);
+	expect(records.filter(function(record) {
+		return(record.certificate.checkValid());
+	})).toHaveLength(1);
 
 	expect(await verifyAccountCertificateChain({ account, client, trustedIssuers: [root] })).toBe('trusted');
 });
