@@ -36,6 +36,27 @@ test('reports usage errors', async () => {
 	expect(noSeed.err).toContain('KEETA_SEED');
 });
 
+test('relayer needs its pools and the shielded WASM package, and refuses terms it cannot use', async () => {
+	const pool = newAccount().publicKeyString.get();
+	const usage = async (argv: string[], message: string) => {
+		const result = await run(['relayer', ...argv]);
+		expect(result.code, argv.join(' ')).toBe(2);
+		expect(result.err, argv.join(' ')).toContain(message);
+	};
+	await usage([], 'relayer takes --pool');
+	await usage(['--pool', 'keeta_nope'], 'is not an account address');
+	await usage(['--pool', pool, '--pool', pool], 'lists a pool twice');
+	await usage(['--pool', pool], 'relayer takes --wasm');
+	await usage(['--pool', pool, '--wasm', 'x.js', '--fee-transfer', '18446744073709551616'], '--fee-transfer is at most');
+	await usage(['--pool', pool, '--wasm', 'x.js', '--gas-limit', '0'], '--gas-limit is 1 to');
+	await usage(['--pool', pool, '--wasm', 'x.js', '--gas-limit', '10000001'], '--gas-limit is 1 to');
+	await usage(['--pool', pool, '--wasm', 'x.js', '--expiry-min-ms', '500000', '--expiry-max-ms', '400000'], '--expiry-min-ms must be above 0');
+
+	const missing = await run(['relayer', '--pool', pool, '--wasm', join(tmpdir(), 'no-such-shielded-wasm.js')]);
+	expect(missing.code).toBe(1);
+	expect(missing.err).toContain('no-such-shielded-wasm.js');
+});
+
 test('build runs cargo-build-sbf for sBPF v3 and reports the programs', async () => {
 	let seen: string[] = [];
 	const result = await run(['build', '--manifest-path', 'contracts/Cargo.toml', '--package', 'escrow', '--out-dir', 'out'], {
