@@ -82,8 +82,16 @@ export class BlockListener {
 		return({ listenersHaveWork });
 	}
 
-	async scan(options?: BlockListenerScanOptions): Promise<{ listenersHaveWork: boolean; }> {
+	/**
+	 * Read the history back to `searchTo` and hand every block to the
+	 * registered listeners.
+	 *
+	 * An error while reading the history is logged, not thrown.
+	 * `completed` is false in that case: blocks may have been missed.
+	 */
+	async scan(options?: BlockListenerScanOptions): Promise<{ listenersHaveWork: boolean; completed: boolean; }> {
 		let listenersHaveWork = false;
+		let completed = false;
 
 		try {
 			let reachedEndOfTime = false;
@@ -156,11 +164,13 @@ export class BlockListener {
 					break;
 				}
 			}
+
+			completed = true;
 		} catch (error) {
 			this.logger?.error('BlockListener::poll', 'Error during discovery:', error);
 		}
 
-		return({ listenersHaveWork });
+		return({ listenersHaveWork, completed });
 	}
 
 	on<K extends keyof NetworkListenerArguments>(_ignore_type: K, args: NetworkListenerArguments[K]): { remove: () => void; } {
@@ -208,6 +218,13 @@ abstract class BaseBlockOperationQueueRunner<
 
 	#lastExtendedScanTime: number | null = null;
 	#lastScanTime: number | null = null;
+
+	/**
+	 * Start time of the last scan that completed: every block up to this
+	 * moment has been seen.  Unlike `#lastScanTime` it does not move when a
+	 * scan fails, so the next scan also covers what the failed one missed.
+	 */
+	#scannedUntil: number | null = null;
 
 	#scanOptions: BaseBlockOperationQueueRunnerScanOptionsRequired | { scanWhenRunning: false; };
 
@@ -282,10 +299,10 @@ abstract class BaseBlockOperationQueueRunner<
 
 			if (extendedScanDue || dueForScan) {
 				let searchTo: BlockListenerScanOptions['searchTo'];
-				if (extendedScanDue) {
+				if (extendedScanDue || this.#scannedUntil === null) {
 					searchTo = { extended: true };
-				} else if (this.#lastScanTime) {
-					searchTo = this.#lastScanTime;
+				} else {
+					searchTo = this.#scannedUntil;
 				}
 
 				const scanResult = await this.#listener.scan({ searchTo });
@@ -293,6 +310,10 @@ abstract class BaseBlockOperationQueueRunner<
 				this.#lastScanTime = now;
 				if (extendedScanDue) {
 					this.#lastExtendedScanTime = now;
+				}
+
+				if (scanResult.completed) {
+					this.#scannedUntil = now;
 				}
 
 				scanYieldedWork = scanResult.listenersHaveWork;
