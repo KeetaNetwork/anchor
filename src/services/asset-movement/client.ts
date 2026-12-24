@@ -1126,11 +1126,8 @@ export class KeetaAssetMovementAnchorProvider extends KeetaAssetMovementAnchorBa
 					account: body.account?.assertAccount().publicKeyString.get(),
 					pagination: body.pagination,
 					persistentAddresses: body.persistentAddresses?.map(pa => ({
-						location: convertAssetLocationToString(pa.location),
-						...('persistentAddressTemplate' in pa ?
-							{ persistentAddressTemplate: pa.persistentAddressTemplate } :
-							{ persistentAddress: pa.persistentAddress }
-						)
+						...pa,
+						location: convertAssetLocationToString(pa.location)
 					})),
 					from: body.from ? {
 						location: convertAssetLocationToString(body.from.location),
