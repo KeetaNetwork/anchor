@@ -1501,7 +1501,6 @@ export abstract class KeetaAnchorQueueRunner<UserRequest = unknown, UserResult =
 
 		const fetchLimit = this.pipeMoveFetchLimit;
 		const allRequests = await this.queue.query({ status: statusTarget, limit: fetchLimit });
-		let requests = allRequests;
 
 		const RequestSentToPipes = new Map<KeetaAnchorQueueRequestID, number>();
 		function IncrRequestSentToPipes(requestID: KeetaAnchorQueueRequestID): void {
@@ -1521,6 +1520,13 @@ export abstract class KeetaAnchorQueueRunner<UserRequest = unknown, UserResult =
 
 		for (const pipe of pipes) {
 			logger?.debug('Processing pipe to target', pipe.target.id, pipe.isBatchPipe ? '(batch pipe)' : '(single item pipe)');
+
+			/*
+			 * Every pipe starts from all the entries: a batch pipe drops
+			 * the ones it has handled from its list as it goes, and that
+			 * must not hide them from the pipes after it
+			 */
+			let requests = allRequests;
 
 			if (pipe.isBatchPipe) {
 				/**

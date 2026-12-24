@@ -1575,6 +1575,77 @@ test('completed retention cleanup preserves pipelined jobs in all stages', async
 	expect(await queue.get(id)).not.toBeNull();
 });
 
+test('Every pipe of a runner receives the entries when one of them is a batch pipe', async function() {
+	for (const order of ['batch-first', 'single-first', 'two-batches'] as const) {
+		await using queue = new KeetaAnchorQueueStorageDriverMemory({ id: `multi-pipe-${order}`, logger: logger });
+
+		await using source = new KeetaAnchorQueueRunnerJSONConfigProc<string, string>({
+			queue: await queue.partition('source'),
+			logger: logger,
+			processor: async function(entry) {
+				return({ status: 'completed', output: entry.request });
+			}
+		});
+		await using single = new KeetaAnchorQueueRunnerJSONConfigProc<string, string>({
+			queue: await queue.partition('single'),
+			logger: logger,
+			processor: async function() {
+				return({ status: 'completed', output: 'ok' });
+			}
+		});
+		await using batch = new KeetaAnchorQueueRunnerJSONConfigProc<string[], string>({
+			queue: await queue.partition('batch'),
+			logger: logger,
+			processor: async function() {
+				return({ status: 'completed', output: 'ok' });
+			}
+		});
+		await using otherBatch = new KeetaAnchorQueueRunnerJSONConfigProc<string[], string>({
+			queue: await queue.partition('other-batch'),
+			logger: logger,
+			processor: async function() {
+				return({ status: 'completed', output: 'ok' });
+			}
+		});
+
+		if (order === 'batch-first') {
+			source.pipeBatch(batch, 10, 1);
+			source.pipe(single);
+		} else if (order === 'single-first') {
+			source.pipe(single);
+			source.pipeBatch(batch, 10, 1);
+		} else {
+			source.pipeBatch(batch, 10, 1);
+			source.pipeBatch(otherBatch, 10, 1);
+		}
+
+		const ids = [await source.add('a'), await source.add('b')];
+		await source.run();
+
+		/*
+		 * Two passes, to show that entries a pipe missed do not stay
+		 * behind for good.  The targets are only maintained here, never
+		 * run, so what they were given is still pending.
+		 */
+		await source.maintain();
+		await source.maintain();
+
+		const received = [
+			(await batch.query({ status: 'pending' })).flatMap(function(entry) { return(entry.request); }),
+			order === 'two-batches' ?
+				(await otherBatch.query({ status: 'pending' })).flatMap(function(entry) { return(entry.request); }) :
+				(await single.query({ status: 'pending' })).map(function(entry) { return(entry.request); })
+		];
+		for (const requests of received) {
+			expect(requests.sort(), order).toEqual(['a', 'b']);
+		}
+
+		for (const id of ids) {
+			expect((await source.get(id))?.status, order).toBe('moved');
+		}
+	}
+});
+
 test('Errors', async function() {
 	const id1 = generateRequestID();
 	const id2 = generateRequestID();
