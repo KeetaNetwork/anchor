@@ -3,6 +3,8 @@ import { BlockListener, BlockQueueRunner, OperationQueueRunner } from './block-l
 import { createNodeAndClient } from './utils/tests/node.js';
 import { KeetaNet } from '../client/index.js';
 import { asleep } from './utils/asleep.js';
+import { AsyncDisposableStack } from './utils/defer.js';
+import { Buffer } from './utils/buffer.js';
 import { KeetaAnchorQueueStorageDriverMemory } from './queue/index.js';
 import type { Block } from '@keetanetwork/keetanet-client/lib/block/index.js';
 import type { BlockOperations } from '@keetanetwork/keetanet-client/lib/block/operations.js';
@@ -314,6 +316,104 @@ test('BlockQueueRunner - scan control and async filtering', async function() {
 	// Should have processed the second block
 	expect(asyncProcessedBlocks.has(secondBlockHash)).toBe(true);
 	expect(asyncProcessedBlocks.size).toBeGreaterThan(countAfterFirst);
+});
+
+test('BlockQueueRunner - a failed scan does not hide blocks from the next scan', async function() {
+	/*
+	 * A history the test controls, so that reading it can fail
+	 */
+	const history: { voteStaple: VoteStaple; }[] = [];
+	let historyAvailable = true;
+	const historyClient = {
+		getHistory: async function(_ignore_account: unknown, options?: { startBlocksHash?: unknown; }) {
+			if (!historyAvailable) {
+				throw(new Error('Simulated network error'));
+			}
+			if (options?.startBlocksHash !== undefined) {
+				return([]);
+			}
+			return([...history]);
+		}
+	};
+
+	function settleBlock(timestamp: Date): string {
+		const hash = new KeetaNet.lib.Block.Hash(Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString('hex'));
+		history.unshift({
+			// eslint-disable-next-line @typescript-eslint/consistent-type-assertions
+			voteStaple: {
+				timestamp: function() { return(timestamp); },
+				blocks: [{ hash: hash }],
+				blocksHash: hash
+			} as unknown as VoteStaple
+		});
+		return(hash.toString());
+	}
+
+	function createRunner(id: string) {
+		const processed: string[] = [];
+		const runner = new (class extends BlockQueueRunner<null, null> {
+			filterBlock(): boolean {
+				return(true);
+			}
+
+			protected async processor(entry: KeetaAnchorQueueEntry<{ blockHash: InstanceType<typeof KeetaNet.lib.Block.Hash> }, null>): Promise<{ status: 'completed'; output: null }> {
+				processed.push(entry.request.blockHash.toString());
+				return({ status: 'completed', output: null });
+			}
+		})({
+			listener: {
+				// eslint-disable-next-line @typescript-eslint/consistent-type-assertions
+				client: historyClient as unknown as KeetaNet.Client,
+				...(logger ? { logger } : {})
+			},
+			queue: new KeetaAnchorQueueStorageDriverMemory({ id: id }),
+			scanOptions: { extendedScanIntervalMs: 60 * 60 * 1000, regularScanIntervalMs: 20 }
+		});
+
+		return({ runner, processed });
+	}
+
+	/* A regular scan fails after a new block settled */
+	{
+		await using cleanup = new AsyncDisposableStack();
+		const { runner, processed } = createRunner('test-failed-regular-scan');
+		cleanup.use(runner);
+
+		await runner.run();
+		expect(processed).toEqual([]);
+
+		await asleep(50);
+		const blockHash = settleBlock(new Date());
+
+		await asleep(50);
+		historyAvailable = false;
+		await runner.run();
+		expect(processed).toEqual([]);
+
+		await asleep(50);
+		historyAvailable = true;
+		await runner.run();
+		expect(processed).toEqual([blockHash]);
+	}
+
+	/* The first scan of a new runner fails, with an older block to catch up on */
+	{
+		await using cleanup = new AsyncDisposableStack();
+		history.length = 0;
+		const blockHash = settleBlock(new Date(Date.now() - (24 * 60 * 60 * 1000)));
+
+		const { runner, processed } = createRunner('test-failed-first-scan');
+		cleanup.use(runner);
+
+		historyAvailable = false;
+		await runner.run();
+		expect(processed).toEqual([]);
+
+		await asleep(50);
+		historyAvailable = true;
+		await runner.run();
+		expect(processed).toEqual([blockHash]);
+	}
 });
 
 test('Block Operation Runner shared Listener', async function() {
