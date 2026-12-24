@@ -896,6 +896,7 @@ test('Asset Movement Anchor Authenticated Client Test', async function() {
 	}
 
 	let userActionNeededValue: KeetaAssetMovementAnchorUserAction[] = [];
+	let listTransactionsAddresses: KeetaAssetMovementAnchorlistTransactionsRequest['persistentAddresses'];
 
 	await using server = new (class extends KeetaNetAssetMovementAnchorHTTPServer {
 		protected async initRoutes(config: KeetaAnchorAssetMovementServerConfig): Promise<Routes> {
@@ -1114,7 +1115,9 @@ test('Asset Movement Anchor Authenticated Client Test', async function() {
 			/**
 			 * Method to list transactions
 			 */
-			listTransactions: async function(_ignored_request: KeetaAssetMovementAnchorlistTransactionsRequest): Promise<Omit<Extract<KeetaAssetMovementAnchorlistPersistentForwardingTransactionsResponse, { ok: true }>, 'ok'>> {
+			listTransactions: async function(request: KeetaAssetMovementAnchorlistTransactionsRequest): Promise<Omit<Extract<KeetaAssetMovementAnchorlistPersistentForwardingTransactionsResponse, { ok: true }>, 'ok'>> {
+				listTransactionsAddresses = request.persistentAddresses;
+
 				return({
 					transactions: [testTransaction],
 					total: '1'
@@ -1494,6 +1497,17 @@ test('Asset Movement Anchor Authenticated Client Test', async function() {
 			],
 			total: 1
 		});
+	}
+
+	{
+		// An address and its template are both passed on to the anchor
+		const persistentAddresses = [
+			{ location: 'chain:evm:123' as const, persistentAddress: 'address', persistentAddressTemplate: 'template-id' },
+			{ location: 'chain:evm:123' as const, persistentAddress: 'address' },
+			{ location: 'chain:evm:123' as const, persistentAddressTemplate: 'template-id' }
+		];
+		await usdcProvider.listTransactions({ account, persistentAddresses });
+		expect(listTransactionsAddresses).toEqual(persistentAddresses);
 	}
 
 	{
