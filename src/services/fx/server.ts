@@ -1801,11 +1801,7 @@ export class KeetaNetFXAnchorHTTPServer extends BaseKeetaNetFXAnchorHTTPServer<K
 
 				for (const operation of block.operations) {
 					if (operation.type === KeetaNet.lib.Block.OperationType.SEND) {
-						if (!config.accounts) {
-							throw(new Error('No accounts configured for FX server, cannot infer liquidity account from block'));
-						}
-
-						if (config.accounts.has(operation.to)) {
+						if (instance.accounts.has(operation.to)) {
 							liquidityAccount = operation.to;
 							break;
 						}

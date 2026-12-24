@@ -1890,3 +1890,67 @@ test('FX Server binds exact RECEIVE per token for separate-token fees and overpa
 	expect(await userClient.balance(token1)).toBe(userToken1Before - 110n);
 	expect(await userClient.balance(token2)).toBe(userToken2Before + 500n);
 }, 30000);
+
+test('FX Server exchanges without a quote when configured with a single account', async function() {
+	await using harness = await createFXTestHarness();
+	const { serverAccount, serverClient, token1, token2, userClients } = harness;
+	const userClient = userClients[0];
+	if (!userClient) {
+		throw(new Error('Expected a user client'));
+	}
+
+	await using server = new KeetaNetFXAnchorHTTPServer({
+		logger: TestLogger,
+		account: serverAccount,
+		client: serverClient,
+		quoteSigner: serverAccount,
+		quoteConfiguration: {
+			requiresQuote: false,
+			validateQuoteBeforeExchange: false,
+			issueQuotes: false
+		},
+		fx: {
+			from: [{
+				currencyCodes: [token1.publicKeyString.get()],
+				to: [token2.publicKeyString.get()]
+			}],
+			getConversionRateAndFee: async function() {
+				return({
+					account: serverAccount,
+					convertedAmount: 50n,
+					cost: { amount: 0n, token: token1 }
+				});
+			}
+		}
+	});
+	await server.start();
+
+	const builder = userClient.initBuilder();
+	builder.send(serverAccount, 100n, token1);
+	builder.receive(serverAccount, 50n, token2, false);
+	const block = (await builder.computeBlocks()).blocks[0];
+	if (!block) {
+		throw(new Error('No block computed'));
+	}
+
+	const response = await fetch(`${server.url}/api/createExchange`, {
+		method: 'POST',
+		headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+		body: JSON.stringify({
+			request: {
+				request: {
+					from: token1.publicKeyString.get(),
+					to: token2.publicKeyString.get(),
+					amount: '100',
+					affinity: 'from'
+				},
+				block: Buffer.from(block.toBytes()).toString('base64')
+			}
+		})
+	});
+	expect(response.status).toBe(200);
+
+	const exchangeID = extractExchangeID(await response.json());
+	const status = await waitForExchangeCompletion(server.url, exchangeID, 10000);
+	expect(status).toHaveProperty('status', 'completed');
+}, 30000);
