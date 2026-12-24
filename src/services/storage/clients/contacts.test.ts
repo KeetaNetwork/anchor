@@ -260,6 +260,30 @@ describe('Contacts Client - List', function() {
 		}));
 	});
 
+	test('list returns every contact when there is more than one page of results', function() {
+		return(withContacts(randomSeed(), async function({ contactsClient }) {
+			// The server returns at most 100 results per search by default
+			const createdIds: string[] = [];
+			for (let index = 0; index < 101; index++) {
+				const { id } = await contactsClient.create({
+					label: `Contact ${index}`,
+					address: { recipient: `0x${index}`, location: 'chain:evm:1' }
+				});
+				createdIds.push(id);
+			}
+			createdIds.sort();
+
+			const listed = await contactsClient.list();
+			expect(listed.map(function(contact) { return(contact.id); }).sort()).toEqual(createdIds);
+
+			const filtered = await contactsClient.list({ location: 'chain:evm:1' });
+			expect(filtered).toHaveLength(createdIds.length);
+
+			const entries = await contactsClient.list({ metadataOnly: true });
+			expect(entries.map(function(entry) { return(entry.path.split('/').pop()); }).sort()).toEqual(createdIds);
+		}));
+	}, 30000);
+
 	test.each(corruptPayloads)('list skips corrupt entry: $name', function({ data }) {
 		return(withContacts(randomSeed(), async function({ contactsClient, provider, account }) {
 			const created = await contactsClient.create({ label: 'Valid', address: keetaAddress });

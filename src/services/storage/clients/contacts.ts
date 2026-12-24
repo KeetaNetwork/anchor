@@ -2,7 +2,7 @@ import type { AssetTransferInstructions, RecipientResolved, KeetaNetAccount, Rai
 import type { AssetLocationLike, PickChainLocation } from '../../asset-movement/lib/location.js';
 import type { KeetaStorageAnchorSession, StorageSubClientConfig } from '../client.js';
 import type { Logger } from '../../../lib/log/index.js';
-import type { StorageObjectMetadata } from '../common.js';
+import type { SearchPagination, StorageObjectMetadata } from '../common.js';
 import { lib as KeetaNetLib } from '@keetanetwork/keetanet-client';
 import { convertAssetLocationToString } from '../../asset-movement/lib/location.js';
 import { Errors } from '../common.js';
@@ -297,31 +297,13 @@ export class StorageContactsClient implements ContactsClient {
 		return(result);
 	}
 
-	async list(options?: { location?: AssetLocationLike; metadataOnly?: false; }): Promise<ContactWithMetadata[]>;
-	async list(options: { location?: AssetLocationLike; metadataOnly: true; }): Promise<StorageObjectMetadata[]>;
-	async list(options?: {
-		location?: AssetLocationLike;
-		metadataOnly?: boolean;
-	}): Promise<ContactWithMetadata[] | StorageObjectMetadata[]> {
-		this.#logger?.debug('StorageContactsClient::list', 'Listing contacts');
-
-		const criteria: { pathPrefix: string; tags?: string[] } = {
-			pathPrefix: this.#session.workingDirectory
-		};
-
-		if (options?.location) {
-			criteria.tags = [locationToTag(options.location)];
-		}
-
-		const searchResult = await this.#session.search(criteria);
-
-		if (options?.metadataOnly) {
-			this.#logger?.debug('StorageContactsClient::list', `Listed ${searchResult.results.length} contact metadata entries`);
-			return(searchResult.results);
-		}
-
+	/**
+	 * Fetch and parse the contacts behind a page of search results.
+	 * Entries that are missing, unreadable, or corrupt are skipped.
+	 */
+	async #resolveContacts(entries: StorageObjectMetadata[]): Promise<ContactWithMetadata[]> {
 		const settled = await Promise.allSettled(
-			searchResult.results.map(async (metadata) => {
+			entries.map(async (metadata) => {
 				const result = await this.#session.get(metadata.path);
 				if (!result) {
 					return(undefined);
@@ -340,6 +322,59 @@ export class StorageContactsClient implements ContactsClient {
 			if (outcome.status === 'fulfilled' && outcome.value) {
 				contacts.push(outcome.value);
 			}
+		}
+
+		return(contacts);
+	}
+
+	async list(options?: { location?: AssetLocationLike; metadataOnly?: false; }): Promise<ContactWithMetadata[]>;
+	async list(options: { location?: AssetLocationLike; metadataOnly: true; }): Promise<StorageObjectMetadata[]>;
+	async list(options?: {
+		location?: AssetLocationLike;
+		metadataOnly?: boolean;
+	}): Promise<ContactWithMetadata[] | StorageObjectMetadata[]> {
+		this.#logger?.debug('StorageContactsClient::list', 'Listing contacts');
+
+		const criteria: { pathPrefix: string; tags?: string[] } = {
+			pathPrefix: this.#session.workingDirectory
+		};
+
+		if (options?.location) {
+			criteria.tags = [locationToTag(options.location)];
+		}
+
+		/**
+		 * The server caps how many results a single search returns, so follow
+		 * the cursor until there are no more pages
+		 */
+		const entries: StorageObjectMetadata[] = [];
+		const contacts: ContactWithMetadata[] = [];
+		const seenCursors = new Set<string>();
+		let pagination: SearchPagination | undefined;
+		do {
+			const searchResult = await this.#session.search(criteria, pagination);
+			if (options?.metadataOnly) {
+				entries.push(...searchResult.results);
+			} else {
+				contacts.push(...await this.#resolveContacts(searchResult.results));
+			}
+
+			const { nextCursor } = searchResult;
+			pagination = undefined;
+			if (nextCursor !== undefined && nextCursor !== '') {
+				// A cursor that comes back again would make this loop endless
+				if (seenCursors.has(nextCursor)) {
+					throw(new Errors.InvariantViolation('Storage server returned the same search cursor twice'));
+				}
+
+				seenCursors.add(nextCursor);
+				pagination = { cursor: nextCursor };
+			}
+		} while (pagination !== undefined);
+
+		if (options?.metadataOnly) {
+			this.#logger?.debug('StorageContactsClient::list', `Listed ${entries.length} contact metadata entries`);
+			return(entries);
 		}
 
 		this.#logger?.debug('StorageContactsClient::list', `Listed ${contacts.length} contacts`);
