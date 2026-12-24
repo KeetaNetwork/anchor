@@ -896,6 +896,7 @@ test('Asset Movement Anchor Authenticated Client Test', async function() {
 	}
 
 	let userActionNeededValue: KeetaAssetMovementAnchorUserAction[] = [];
+	let listTemplatesPagination: { limit?: number; offset?: number; } | undefined;
 
 	await using server = new (class extends KeetaNetAssetMovementAnchorHTTPServer {
 		protected async initRoutes(config: KeetaAnchorAssetMovementServerConfig): Promise<Routes> {
@@ -1166,6 +1167,8 @@ test('Asset Movement Anchor Authenticated Client Test', async function() {
 				if (!request.account) {
 					throw(new Error('Missing account authentication'));
 				}
+
+				listTemplatesPagination = request.pagination;
 
 				return({
 					templates: [
@@ -1494,6 +1497,11 @@ test('Asset Movement Anchor Authenticated Client Test', async function() {
 			],
 			total: 1
 		});
+		expect(listTemplatesPagination).toBeUndefined();
+
+		// The requested page is passed on to the anchor
+		await usdcProvider.listForwardingAddressTemplates({ account, pagination: { limit: 10, offset: 20 }});
+		expect(listTemplatesPagination).toEqual({ limit: 10, offset: 20 });
 	}
 
 	{
