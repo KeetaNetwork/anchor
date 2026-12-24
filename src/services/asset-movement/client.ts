@@ -1061,7 +1061,8 @@ export class KeetaAssetMovementAnchorProvider extends KeetaAssetMovementAnchorBa
 				return({
 					...(body.account ? { account: body.account.assertAccount().publicKeyString.get() } : {}),
 					asset: body.asset?.map(a => convertAssetSearchInputToCanonical(a)),
-					location: body.location?.map(l => convertAssetLocationToString(l))
+					location: body.location?.map(l => convertAssetLocationToString(l)),
+					...(body.pagination ? { pagination: body.pagination } : {})
 				});
 			},
 			getSignedData: getKeetaAssetMovementAnchorListForwardingAddressTemplateRequestSigningData,
