@@ -2175,6 +2175,19 @@ suite('Driver Tests', async function() {
 					}, 60_000);
 				}
 
+				/* Test that every JSON output is stored as it is, including the falsy ones, which are not the same as no output */
+				testRunner('Set Status Keeps Falsy Outputs', async function() {
+					await using localQueue = await queue.partition('falsy-outputs');
+
+					for (const output of [0, false, '', null]) {
+						const id = await localQueue.add({ key: 'falsy_output' });
+						await localQueue.setStatus(id, 'completed', { output: output });
+
+						const entry = await localQueue.get(id);
+						expect(entry?.output).toBe(output);
+					}
+				});
+
 				/*
 				 * Moving an entry to the back of the line sets its status
 				 * without an output, which must leave the stored output

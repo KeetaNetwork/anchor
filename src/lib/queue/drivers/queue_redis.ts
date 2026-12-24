@@ -233,7 +233,7 @@ export default class KeetaAnchorQueueStorageDriverRedis<QueueRequest extends JSO
 			failures: newEntryRaw.failures ?? existingEntry.failures,
 			updated: newEntryRaw.updated.getTime(),
 			lastError: newEntryRaw.lastError !== undefined ? newEntryRaw.lastError : existingEntry.lastError,
-			output: newEntryRaw.output !== undefined ? newEntryRaw.output ? JSON.stringify(newEntryRaw.output) : null : existingEntry.output
+			output: newEntryRaw.output !== undefined ? JSON.stringify(newEntryRaw.output) : existingEntry.output
 		};
 
 		const updatedEntry: QueueEntryData = {
